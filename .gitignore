@@ -1,0 +1,8 @@
+os.img
+disk.img
+*.bin
+*.o
+step9.ps1
+record.ps1
+RESUME.txt
+DEMO-CHECKLIST.txt
