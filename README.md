@@ -56,10 +56,11 @@ capture the mouse, and press Ctrl+Alt+G to release it.
 ## Screenshots
 
 ![Boot](screenshots/boot.png)
-![Desktop](screenshots/desktop.png)
+![Desktop](screenshots/desktop-win95.png)
+![Start menu](screenshots/start-menu.png)
 ![Files](screenshots/files.png)
 ![Editor](screenshots/editor.png)
-![Settings](screenshots/settings.png)
+![Settings](screenshots/settings-teal.png)
 ![Terminal](screenshots/terminal.png)
 ![Snake](screenshots/snake.png)
 
