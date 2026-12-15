@@ -20,6 +20,15 @@ inline void outw(unsigned short port, unsigned short value) {
     asm volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
 }
 
+void power_off() {
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+    while (true) {
+        asm volatile ("cli");
+        asm volatile ("hlt");
+    }
+}
+
 void reboot_now() {
     asm volatile ("cli");
     for (int i = 0; i < 100000; i++) {
@@ -369,25 +378,29 @@ extern "C" void timer_stub();
 int theme = 0;
 int pointer_speed = 1;
 char os_name[16] = "XIE";
-const char* theme_names[4] = {"Blue", "Green", "Amber", "Midnight"};
-const unsigned char theme_desk[4]  = {0x17, 0x27, 0x67, 0x07};
-const unsigned char theme_title[4] = {0x1f, 0x2f, 0x6f, 0x5f};
-const unsigned char theme_bar[4]   = {0x70, 0x70, 0x70, 0x70};
-const unsigned char theme_icon[4]  = {0x70, 0x70, 0x70, 0x70};
-const unsigned char theme_sel[4]   = {0x2f, 0x1f, 0x4f, 0x3f};
+const int NUM_THEMES = 6;
+const char* theme_names[NUM_THEMES] = {"Teal", "Green", "Amber", "Midnight", "Crimson", "Violet"};
+const unsigned char theme_desk[NUM_THEMES]  = {0x37, 0x27, 0x67, 0x07, 0x47, 0x57};
+const unsigned char theme_title[NUM_THEMES] = {0x1f, 0x2f, 0x6f, 0x5f, 0x4f, 0x5f};
+const unsigned char theme_bar[NUM_THEMES]   = {0x70, 0x70, 0x70, 0x70, 0x70, 0x70};
+const unsigned char theme_icon[NUM_THEMES]  = {0x70, 0x70, 0x70, 0x70, 0x70, 0x70};
+const unsigned char theme_sel[NUM_THEMES]   = {0x2f, 0x1f, 0x4f, 0x3f, 0x1f, 0x2f};
+
+int clock_row = 0;
 
 void draw_clock() {
     volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
     unsigned int seconds = ticks / 100;
     unsigned int minutes = (seconds / 60) % 100;
     seconds = seconds % 60;
-    unsigned short clock_color = theme_title[theme] << 8;
+    unsigned short clock_color = (clock_row == 24 ? 0x70 : theme_title[theme]) << 8;
+    int base = clock_row * 80 + 75;
 
-    screen[75] = clock_color | ('0' + minutes / 10);
-    screen[76] = clock_color | ('0' + minutes % 10);
-    screen[77] = clock_color | ':';
-    screen[78] = clock_color | ('0' + seconds / 10);
-    screen[79] = clock_color | ('0' + seconds % 10);
+    screen[base + 0] = clock_color | ('0' + minutes / 10);
+    screen[base + 1] = clock_color | ('0' + minutes % 10);
+    screen[base + 2] = clock_color | ':';
+    screen[base + 3] = clock_color | ('0' + seconds / 10);
+    screen[base + 4] = clock_color | ('0' + seconds % 10);
 }
 
 extern "C" unsigned int timer_handler(unsigned int esp) {
@@ -1163,7 +1176,7 @@ bool settings_load() {
     if (rec->magic != SETTINGS_MAGIC) {
         return false;
     }
-    if (rec->theme < 4) {
+    if (rec->theme < (unsigned int)NUM_THEMES) {
         theme = rec->theme;
     }
     sound_enabled = (rec->sound != 0);
@@ -1182,7 +1195,7 @@ bool settings_load() {
 
 void settings_adjust(int item, int dir) {
     if (item == 0) {
-        theme = (theme + dir + 4) % 4;
+        theme = (theme + dir + NUM_THEMES) % NUM_THEMES;
     } else if (item == 2) {
         sound_enabled = !sound_enabled;
         if (!sound_enabled) {
@@ -2337,83 +2350,184 @@ void number_to_text(unsigned int number, char* out) {
 const int NUM_APPS = 6;
 const char* app_names[NUM_APPS] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings"};
 const char* app_symbols[NUM_APPS] = {"[=]", "[#]", "[+]", ">_", "~~o", "{*}"};
+const char* app_hints[NUM_APPS] = {"write", "browse", "math", "commands", "play", "options"};
 
-void draw_icon(Terminal& term, int index, bool selected) {
-    int left = 1 + index * 13;
-    int top = 6;
-    unsigned char color = selected ? theme_sel[theme] : theme_icon[theme];
+unsigned char texture_color() {
+    unsigned char bg = theme_desk[theme] >> 4;
+    return (bg << 4) | (bg + 8);
+}
 
-    fill_rect(term, top, left, 5, 12, color);
-    put_at(term, top, left, 0xDA, color);
-    put_at(term, top, left + 11, 0xBF, color);
-    put_at(term, top + 4, left, 0xC0, color);
-    put_at(term, top + 4, left + 11, 0xD9, color);
-    for (int i = 1; i < 11; i++) {
-        put_at(term, top, left + i, 0xC4, color);
-        put_at(term, top + 4, left + i, 0xC4, color);
+void draw_frame(Terminal& term, int row, int col, int height, int width, unsigned char color, bool dbl) {
+    unsigned char tl = dbl ? 0xC9 : 0xDA;
+    unsigned char tr = dbl ? 0xBB : 0xBF;
+    unsigned char bl = dbl ? 0xC8 : 0xC0;
+    unsigned char br = dbl ? 0xBC : 0xD9;
+    unsigned char hz = dbl ? 0xCD : 0xC4;
+    unsigned char vt = dbl ? 0xBA : 0xB3;
+    fill_rect(term, row, col, height, width, color);
+    put_at(term, row, col, tl, color);
+    put_at(term, row, col + width - 1, tr, color);
+    put_at(term, row + height - 1, col, bl, color);
+    put_at(term, row + height - 1, col + width - 1, br, color);
+    for (int i = 1; i < width - 1; i++) {
+        put_at(term, row, col + i, hz, color);
+        put_at(term, row + height - 1, col + i, hz, color);
     }
-    for (int r = 1; r < 4; r++) {
-        put_at(term, top + r, left, 0xB3, color);
-        put_at(term, top + r, left + 11, 0xB3, color);
+    for (int r = 1; r < height - 1; r++) {
+        put_at(term, row + r, col, vt, color);
+        put_at(term, row + r, col + width - 1, vt, color);
     }
-
-    const char* symbol = app_symbols[index];
-    const char* name = app_names[index];
-    print_at(term, top + 1, left + (12 - text_length(symbol)) / 2, symbol, color);
-    print_at(term, top + 2, left + (12 - text_length(name)) / 2, name, color);
 }
 
-bool reboot_hover = false;
-
-bool reboot_hit(int col, int row) {
-    return col >= 60 && col < 78 && row >= 20 && row <= 22;
+void draw_shadow(Terminal& term, int row, int col, int height, int width) {
+    for (int r = 1; r <= height; r++) {
+        if (row + r < 24 && col + width < 80) {
+            put_at(term, row + r, col + width, ' ', 0x00);
+        }
+    }
+    for (int c = 1; c <= width; c++) {
+        if (row + height < 24 && col + c < 80) {
+            put_at(term, row + height, col + c, ' ', 0x00);
+        }
+    }
 }
 
-void draw_reboot_button(Terminal& term) {
-    unsigned char color = reboot_hover ? 0x6f : 0x4f;
-    fill_rect(term, 20, 60, 3, 18, color);
-    print_at(term, 21, 64, "Reboot (R)", color);
-}
+const char* art_top[NUM_APPS] = {
+    "\xDA\xC4\xC4\xC4\xBF", " \xDC\xDC\xDC ", "\xDA\xC4\xC4\xC4\xBF",
+    "\xDA\xC4\xC4\xC4\xBF", "\xDA\xC4\xC4\xC4\xBF", "\xDA\xC4\xC4\xC4\xBF"
+};
+const char* art_mid[NUM_APPS] = {
+    "\xB3" "\xF0\xF0\xF0" "\xB3", "\xDB\xDB\xDB\xDB\xDB", "\xB3" "789" "\xB3",
+    "\xB3" ">_ " "\xB3", "\xB3" "~~o" "\xB3", "\xB3 " "\x0F" " \xB3"
+};
+const unsigned char art_fg[NUM_APPS] = {0x0F, 0x0E, 0x0F, 0x0F, 0x0A, 0x0B};
+const int menu_rows[8] = {12, 13, 14, 15, 16, 18, 20, 21};
 
-void do_reboot(Terminal& term) {
-    fill_rect(term, 20, 60, 3, 18, 0x4f);
-    print_at(term, 21, 62, "Restarting...", 0x4f);
+void restart_system(Terminal& term) {
+    draw_frame(term, 10, 24, 5, 32, 0x4f, true);
+    print_at(term, 12, 33, "Restarting...", 0x4f);
     beep(500, 12);
     wait_ticks(15);
     reboot_now();
 }
 
-void draw_desktop(Terminal& term, int selected) {
-    unsigned char title_color = theme_title[theme];
-    fill_rect(term, 0, 0, 25, 80, theme_desk[theme]);
-    fill_rect(term, 0, 0, 1, 80, title_color);
-    print_at(term, 0, 1, os_name, title_color);
-    print_at(term, 0, 1 + text_length(os_name), " Desktop", title_color);
-    fill_rect(term, 24, 0, 1, 80, theme_bar[theme]);
-    print_at(term, 24, 1, "Left/Right: choose    Enter: open    R: reboot", theme_bar[theme]);
-    print_at(term, 3, 2, "Welcome to ", title_color);
-    print_at(term, 3, 13, os_name, title_color);
-    print_at(term, 3, 13 + text_length(os_name), "! Pick an app:", title_color);
-    for (int i = 0; i < NUM_APPS; i++) {
-        draw_icon(term, i, i == selected);
+void shut_down(Terminal& term) {
+    hide_cursor();
+    fill_rect(term, 0, 0, 25, 80, 0x00);
+    const char* message = "It's now safe to turn off your computer.";
+    print_at(term, 12, (80 - text_length(message)) / 2, message, 0x06);
+    beep(784, 10);
+    wait_ticks(12);
+    beep(523, 20);
+    wait_ticks(30);
+    power_off();
+}
+
+int menu_item_at(int col, int row) {
+    if (col < 3 || col > 22) {
+        return -1;
     }
+    for (int i = 0; i < 8; i++) {
+        if (row == menu_rows[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void draw_start_menu(Terminal& term, int menu_sel) {
+    unsigned char accent = theme_title[theme];
+    draw_frame(term, 11, 0, 13, 24, 0x70, false);
+    fill_rect(term, 12, 1, 11, 3, accent);
+    int name_length = text_length(os_name);
+    if (name_length > 10) {
+        name_length = 10;
+    }
+    for (int i = 0; i < name_length; i++) {
+        put_at(term, 22 - name_length + i, 2, os_name[i], accent);
+    }
+    const char* items[8] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings", "Restart...", "Shut Down..."};
+    for (int i = 0; i < 8; i++) {
+        unsigned char color = (i == menu_sel) ? accent : 0x70;
+        fill_rect(term, menu_rows[i], 4, 1, 19, color);
+        print_at(term, menu_rows[i], 6, items[i], color);
+    }
+    put_at(term, 18, 21, 0x10, (menu_sel == 5) ? accent : 0x70);
+    for (int c = 4; c < 23; c++) {
+        put_at(term, 17, c, 0xC4, 0x70);
+        put_at(term, 19, c, 0xC4, 0x70);
+    }
+}
+
+void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
+    unsigned char desk_color = theme_desk[theme];
+    unsigned char bg = desk_color & 0xF0;
+    unsigned char accent = theme_title[theme];
+
+    fill_rect(term, 0, 0, 24, 80, desk_color);
+
+    const char* mark[5] = {
+        "#   #   #####   #####",
+        " # #      #     #",
+        "  #       #     ####",
+        " # #      #     #",
+        "#   #   #####   #####"
+    };
+    unsigned char mark_color = bg | ((bg >> 4) + 8);
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; mark[r][c] != 0; c++) {
+            if (mark[r][c] == '#') {
+                put_at(term, 14 + r, 52 + c, 0xDB, mark_color);
+            }
+        }
+    }
+
+    for (int i = 0; i < NUM_APPS; i++) {
+        int top = 1 + i * 4;
+        unsigned char art_color = bg | art_fg[i];
+        print_at(term, top, 3, art_top[i], art_color);
+        print_at(term, top + 1, 3, art_mid[i], art_color);
+        unsigned char label_color = (i == selected) ? accent : (bg | 0x0F);
+        const char* name = app_names[i];
+        print_at(term, top + 2, (11 - text_length(name)) / 2, name, label_color);
+    }
+
+    print_at(term, 1, 14, "Click an icon, then double-click it (or press Enter) to open.", bg | 0x0F);
+    print_at(term, 2, 14, "Up/Down: choose    S: Start menu    R: restart", bg | 0x0F);
     if (disk_present) {
-        print_at(term, 14, 2, "Data disk found. Notes are saved automatically.", 0x1b);
+        print_at(term, 22, 14, "Data disk: found", bg | 0x0F);
     } else {
-        print_at(term, 14, 2, "No data disk found. Notes will not survive a restart.", 0x1e);
+        print_at(term, 22, 14, "Data disk: not found - notes will not be saved", bg | 0x0E);
     }
     if (mouse_present) {
-        print_at(term, 16, 2, "Mouse found. Move it over an icon and click to open.", 0x1b);
+        print_at(term, 23, 14, "Mouse: found", bg | 0x0F);
+    } else {
+        print_at(term, 23, 14, "Mouse: not found - use the keyboard", bg | 0x0E);
     }
-    draw_reboot_button(term);
+
+    fill_rect(term, 24, 0, 1, 80, 0x70);
+    print_at(term, 24, 0, " ", menu_open ? 0x0F : 0x70);
+    put_at(term, 24, 1, 0x04, menu_open ? 0x0F : 0x70);
+    print_at(term, 24, 2, " Start ", menu_open ? 0x0F : 0x70);
+    put_at(term, 24, 9, 0xDD, 0x78);
+    put_at(term, 24, 72, 0x0D, 0x70);
+
+    if (menu_open) {
+        draw_start_menu(term, menu_sel);
+    }
     draw_clock();
+}
+
+void draw_title_bar(Terminal& term, const char* title, unsigned char color) {
+    fill_rect(term, 0, 0, 1, 80, color);
+    put_at(term, 0, 1, 0x04, color);
+    print_at(term, 0, 3, title, color);
 }
 
 void draw_app_screen(Terminal& term, const char* title, const char* hint) {
     term.color = 0x0f;
     term.clear();
-    fill_rect(term, 0, 0, 1, 80, theme_title[theme]);
-    print_at(term, 0, 1, title, theme_title[theme]);
+    draw_title_bar(term, title, theme_title[theme]);
     fill_rect(term, 24, 0, 1, 80, theme_bar[theme]);
     print_at(term, 24, 1, hint, theme_bar[theme]);
     draw_clock();
@@ -3427,12 +3541,12 @@ void run_settings(Terminal& term) {
 }
 
 int icon_at(int col, int row) {
-    if (row < 6 || row > 10) {
+    if (col < 0 || col > 10) {
         return -1;
     }
     for (int i = 0; i < NUM_APPS; i++) {
-        int left = 1 + i * 13;
-        if (col >= left && col < left + 12) {
+        int top = 1 + i * 4;
+        if (row >= top && row <= top + 2) {
             return i;
         }
     }
@@ -3440,6 +3554,7 @@ int icon_at(int col, int row) {
 }
 
 void open_app(Terminal& term, int app) {
+    clock_row = 0;
     beep(1400, 4);
     if (app == 0) {
         run_notes(term);
@@ -3458,12 +3573,16 @@ void open_app(Terminal& term, int app) {
 
 void run_desktop(Terminal& term) {
     int selected = 0;
+    bool menu_open = false;
+    int menu_sel = 0;
+    unsigned int last_click_tick = 0;
+    int last_click_icon = -1;
     while (true) {
         hide_cursor();
         pointer_row = -1;
         pointer_col = -1;
-        reboot_hover = mouse_present && reboot_hit(mouse_x / 9, mouse_y / 16);
-        draw_desktop(term, selected);
+        clock_row = 24;
+        draw_desktop(term, selected, menu_open, menu_sel);
         mouse_moved = false;
         mouse_clicked = false;
         bool redraw = false;
@@ -3476,40 +3595,92 @@ void run_desktop(Terminal& term) {
             char c = read_key();
             mouse_listening = false;
 
+            int action = -1;
+
             if (c == 6) {
-                bool over = reboot_hit(mouse_x / 9, mouse_y / 16);
-                if (over != reboot_hover) {
-                    reboot_hover = over;
-                    redraw = true;
-                }
-                int icon = icon_at(mouse_x / 9, mouse_y / 16);
-                if (icon != -1 && icon != selected) {
-                    selected = icon;
-                    beep(1000, 2);
-                    redraw = true;
+                if (menu_open) {
+                    int item = menu_item_at(mouse_x / 9, mouse_y / 16);
+                    if (item != -1 && item != menu_sel) {
+                        menu_sel = item;
+                        redraw = true;
+                    }
                 }
             } else if (c == 5) {
-                if (reboot_hit(mouse_x / 9, mouse_y / 16)) {
-                    do_reboot(term);
+                int col = mouse_x / 9;
+                int row = mouse_y / 16;
+                if (row == 24 && col <= 8) {
+                    menu_open = !menu_open;
+                    menu_sel = 0;
+                    beep(1000, 2);
+                    redraw = true;
+                } else if (menu_open) {
+                    int item = menu_item_at(col, row);
+                    menu_open = false;
+                    redraw = true;
+                    if (item != -1) {
+                        action = item;
+                    }
+                } else {
+                    int icon = icon_at(col, row);
+                    if (icon != -1) {
+                        if (icon == last_click_icon && ticks - last_click_tick < 50) {
+                            last_click_icon = -1;
+                            action = icon;
+                        } else {
+                            selected = icon;
+                            last_click_icon = icon;
+                            last_click_tick = ticks;
+                            beep(1000, 2);
+                        }
+                        redraw = true;
+                    }
                 }
-                int icon = icon_at(mouse_x / 9, mouse_y / 16);
-                if (icon != -1) {
-                    selected = icon;
-                    open_app(term, selected);
+            } else if (menu_open) {
+                if (c == 27 || c == 's' || c == 'S') {
+                    menu_open = false;
+                    redraw = true;
+                } else if (c == 1 || c == 3) {
+                    menu_sel = (menu_sel + 7) % 8;
+                    beep(1000, 2);
+                    redraw = true;
+                } else if (c == 2 || c == 4) {
+                    menu_sel = (menu_sel + 1) % 8;
+                    beep(1000, 2);
+                    redraw = true;
+                } else if (c == '\n') {
+                    menu_open = false;
+                    action = menu_sel;
                     redraw = true;
                 }
+            } else if (c == 's' || c == 'S' || c == '\t') {
+                menu_open = true;
+                menu_sel = 0;
+                beep(1000, 2);
+                redraw = true;
             } else if (c == 'r' || c == 'R') {
-                do_reboot(term);
-            } else if (c == 3 || c == 1) {
+                restart_system(term);
+            } else if (c == 1 || c == 3) {
                 selected = (selected + NUM_APPS - 1) % NUM_APPS;
                 beep(1000, 2);
                 redraw = true;
-            } else if (c == 4 || c == 2) {
+            } else if (c == 2 || c == 4) {
                 selected = (selected + 1) % NUM_APPS;
                 beep(1000, 2);
                 redraw = true;
             } else if (c == '\n') {
-                open_app(term, selected);
+                action = selected;
+                redraw = true;
+            }
+
+            if (action != -1) {
+                if (action <= 5) {
+                    selected = action;
+                    open_app(term, action);
+                } else if (action == 6) {
+                    restart_system(term);
+                } else {
+                    shut_down(term);
+                }
                 redraw = true;
             }
         }
@@ -3561,6 +3732,10 @@ void run_boot_animation(Terminal& term) {
         if (!skip) {
             skip = boot_wait(25);
         }
+    }
+
+    for (int i = 0; i < 21; i++) {
+        put_at(term, 11, 29 + i, 0xCD, 0x0b);
     }
 
     const char* tagline = "Built from scratch in C++ and assembly";
