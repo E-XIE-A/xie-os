@@ -56,8 +56,11 @@ capture the mouse, and press Ctrl+Alt+G to release it.
 ## Screenshots
 
 ![Boot](screenshots/boot.png)
-![Desktop](screenshots/desktop-win95.png)
-![Start menu](screenshots/start-menu.png)
+![Desktop](screenshots/desktop-dino.png)
+![Start menu](screenshots/start-menu-dino.png)
+![Dino Start button](screenshots/dino-start-button.png)
+![Windows](screenshots/windows-dino.png)
+![Calculator](screenshots/calculator-window.png)
 ![Files](screenshots/files.png)
 ![Editor](screenshots/editor.png)
 ![Settings](screenshots/settings-teal.png)

@@ -460,6 +460,9 @@ void init_interrupts() {
     asm volatile ("sti");
 }
 
+volatile bool wake_on_second = false;
+volatile unsigned int wake_last = 0;
+
 char read_key() {
     while (true) {
         asm volatile ("cli");
@@ -475,6 +478,11 @@ char read_key() {
                     asm volatile ("sti");
                     return 6;
                 }
+            }
+            if (wake_on_second && ticks / 100 != wake_last) {
+                wake_last = ticks / 100;
+                asm volatile ("sti");
+                return 7;
             }
             asm volatile ("sti; hlt");
             continue;
@@ -2381,12 +2389,12 @@ void draw_frame(Terminal& term, int row, int col, int height, int width, unsigne
 
 void draw_shadow(Terminal& term, int row, int col, int height, int width) {
     for (int r = 1; r <= height; r++) {
-        if (row + r < 24 && col + width < 80) {
+        if (row + r < 23 && col + width < 80) {
             put_at(term, row + r, col + width, ' ', 0x00);
         }
     }
     for (int c = 1; c <= width; c++) {
-        if (row + height < 24 && col + c < 80) {
+        if (row + height < 23 && col + c < 80) {
             put_at(term, row + height, col + c, ' ', 0x00);
         }
     }
@@ -2401,7 +2409,7 @@ const char* art_mid[NUM_APPS] = {
     "\xB3" ">_ " "\xB3", "\xB3" "~~o" "\xB3", "\xB3 " "\x0F" " \xB3"
 };
 const unsigned char art_fg[NUM_APPS] = {0x0F, 0x0E, 0x0F, 0x0F, 0x0A, 0x0B};
-const int menu_rows[8] = {12, 13, 14, 15, 16, 18, 20, 21};
+const int menu_rows[9] = {11, 12, 13, 14, 15, 17, 18, 20, 21};
 
 void restart_system(Terminal& term) {
     draw_frame(term, 10, 24, 5, 32, 0x4f, true);
@@ -2427,7 +2435,7 @@ int menu_item_at(int col, int row) {
     if (col < 3 || col > 22) {
         return -1;
     }
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 9; i++) {
         if (row == menu_rows[i]) {
             return i;
         }
@@ -2437,26 +2445,363 @@ int menu_item_at(int col, int row) {
 
 void draw_start_menu(Terminal& term, int menu_sel) {
     unsigned char accent = theme_title[theme];
-    draw_frame(term, 11, 0, 13, 24, 0x70, false);
-    fill_rect(term, 12, 1, 11, 3, accent);
+    draw_frame(term, 10, 0, 13, 24, 0x70, false);
+    fill_rect(term, 11, 1, 11, 3, accent);
     int name_length = text_length(os_name);
     if (name_length > 10) {
         name_length = 10;
     }
     for (int i = 0; i < name_length; i++) {
-        put_at(term, 22 - name_length + i, 2, os_name[i], accent);
+        put_at(term, 21 - name_length + i, 2, os_name[i], accent);
     }
-    const char* items[8] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings", "Restart...", "Shut Down..."};
-    for (int i = 0; i < 8; i++) {
+    const char* items[9] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings", "System Info", "Restart...", "Shut Down..."};
+    for (int i = 0; i < 9; i++) {
         unsigned char color = (i == menu_sel) ? accent : 0x70;
         fill_rect(term, menu_rows[i], 4, 1, 19, color);
         print_at(term, menu_rows[i], 6, items[i], color);
     }
-    put_at(term, 18, 21, 0x10, (menu_sel == 5) ? accent : 0x70);
     for (int c = 4; c < 23; c++) {
-        put_at(term, 17, c, 0xC4, 0x70);
+        put_at(term, 16, c, 0xC4, 0x70);
         put_at(term, 19, c, 0xC4, 0x70);
     }
+}
+
+struct Win {
+    bool open;
+    int row;
+    int col;
+    int h;
+    int w;
+};
+
+Win wins[2] = {{false, 3, 22, 13, 28}, {false, 8, 34, 12, 42}};
+int win_order[2] = {0, 1};
+const char* win_titles[2] = {"Calculator", "System Info"};
+int drag_win = -1;
+
+int calc_acc = 0;
+int calc_cur = 0;
+char calc_op = 0;
+bool calc_new = true;
+bool calc_error = false;
+
+void calc_apply() {
+    if (calc_op == 0) {
+        calc_acc = calc_cur;
+    } else if (calc_op == '+') {
+        calc_acc = calc_acc + calc_cur;
+    } else if (calc_op == '-') {
+        calc_acc = calc_acc - calc_cur;
+    } else if (calc_op == '*') {
+        calc_acc = calc_acc * calc_cur;
+    } else if (calc_op == '/') {
+        if (calc_cur == 0) {
+            calc_error = true;
+            calc_acc = 0;
+        } else {
+            calc_acc = calc_acc / calc_cur;
+        }
+    }
+    calc_cur = calc_acc;
+}
+
+bool is_calc_key(char c) {
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/' ||
+           c == '=' || c == 'c' || c == 'C' || c == '\b' || c == '\n';
+}
+
+void calc_press(char key) {
+    if (key == 'C' || key == 'c') {
+        calc_acc = 0;
+        calc_cur = 0;
+        calc_op = 0;
+        calc_new = true;
+        calc_error = false;
+        return;
+    }
+    if (calc_error) {
+        return;
+    }
+    if (key == '\n') {
+        key = '=';
+    }
+    if (key >= '0' && key <= '9') {
+        if (calc_new) {
+            calc_cur = 0;
+            calc_new = false;
+        }
+        if (calc_cur < 100000000) {
+            calc_cur = calc_cur * 10 + (key - '0');
+        }
+    } else if (key == '\b') {
+        if (!calc_new) {
+            calc_cur = calc_cur / 10;
+        }
+    } else if (key == '=') {
+        if (!calc_new) {
+            calc_apply();
+        }
+        calc_op = 0;
+        calc_new = true;
+    } else if (key == '+' || key == '-' || key == '*' || key == '/') {
+        if (!calc_new) {
+            calc_apply();
+        }
+        calc_op = key;
+        calc_new = true;
+    }
+}
+
+char calc_button_at(int col, int row, int win_col, int win_row) {
+    const char keys[16] = {'7', '8', '9', '/', '4', '5', '6', '*', '1', '2', '3', '-', '0', 'C', '=', '+'};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            int button_row = win_row + 4 + i * 2;
+            int button_col = win_col + 2 + j * 6;
+            if (row == button_row && col >= button_col - 1 && col <= button_col + 3) {
+                return keys[i * 4 + j];
+            }
+        }
+    }
+    return 0;
+}
+
+int front_window() {
+    for (int k = 1; k >= 0; k--) {
+        if (wins[win_order[k]].open) {
+            return win_order[k];
+        }
+    }
+    return -1;
+}
+
+void bring_to_front(int id) {
+    int position = 0;
+    for (int k = 0; k < 2; k++) {
+        if (win_order[k] == id) {
+            position = k;
+        }
+    }
+    for (int k = position; k < 1; k++) {
+        win_order[k] = win_order[k + 1];
+    }
+    win_order[1] = id;
+}
+
+void open_window(int id) {
+    wins[id].open = true;
+    bring_to_front(id);
+}
+
+int window_at(int col, int row) {
+    for (int k = 1; k >= 0; k--) {
+        int id = win_order[k];
+        if (wins[id].open && row >= wins[id].row && row < wins[id].row + wins[id].h &&
+            col >= wins[id].col && col < wins[id].col + wins[id].w) {
+            return id;
+        }
+    }
+    return -1;
+}
+
+int taskbar_window_at(int col) {
+    int n = 0;
+    for (int id = 0; id < 2; id++) {
+        if (wins[id].open) {
+            int x = 19 + n * 15;
+            if (col >= x && col <= x + 13) {
+                return id;
+            }
+            n++;
+        }
+    }
+    return -1;
+}
+
+int print_num_at(Terminal& term, int row, int col, unsigned int value, unsigned char color) {
+    char text[16];
+    number_to_text(value, text);
+    print_at(term, row, col, text, color);
+    return col + text_length(text);
+}
+
+void draw_calc_body(Terminal& term, int r, int c) {
+    fill_rect(term, r + 2, c + 2, 1, 24, 0x07);
+    char text[16];
+    if (calc_error) {
+        copy_text(text, "Error");
+    } else {
+        unsigned int magnitude = calc_cur < 0 ? (unsigned int)(-calc_cur) : (unsigned int)calc_cur;
+        char digits[16];
+        number_to_text(magnitude, digits);
+        int pos = 0;
+        if (calc_cur < 0) {
+            text[pos] = '-';
+            pos++;
+        }
+        for (int i = 0; digits[i] != 0; i++) {
+            text[pos] = digits[i];
+            pos++;
+        }
+        text[pos] = 0;
+    }
+    print_at(term, r + 2, c + 26 - text_length(text), text, 0x0F);
+
+    const char keys[16] = {'7', '8', '9', '/', '4', '5', '6', '*', '1', '2', '3', '-', '0', 'C', '=', '+'};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            char k = keys[i * 4 + j];
+            unsigned char color = 0x70;
+            if (k == '/' || k == '*' || k == '-' || k == '+') {
+                color = 0x71;
+            } else if (k == 'C') {
+                color = 0x74;
+            } else if (k == '=') {
+                color = 0x72;
+            }
+            int br = r + 4 + i * 2;
+            int bc = c + 2 + j * 6;
+            put_at(term, br, bc, '[', color);
+            put_at(term, br, bc + 1, k, color);
+            put_at(term, br, bc + 2, ']', color);
+        }
+    }
+    print_at(term, r + 11, c + 2, "Click or type the keys", 0x78);
+}
+
+void draw_sysinfo_body(Terminal& term, int r, int c) {
+    unsigned int used = 0;
+    unsigned int available = 0;
+    Block* block = heap_first;
+    while (block != 0) {
+        if (block->free) {
+            available = available + block->size;
+        } else {
+            used = used + block->size;
+        }
+        block = block->next;
+    }
+    int file_count = 0;
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used) {
+            file_count++;
+        }
+    }
+    int end = 0;
+    print_at(term, r + 2, c + 3, "System:", 0x70);
+    print_at(term, r + 2, c + 14, os_name, 0x70);
+    print_at(term, r + 3, c + 3, "Uptime:", 0x70);
+    end = print_num_at(term, r + 3, c + 14, ticks / 100, 0x70);
+    print_at(term, r + 3, end, " seconds", 0x70);
+    print_at(term, r + 4, c + 3, "Heap used:", 0x70);
+    end = print_num_at(term, r + 4, c + 14, used, 0x70);
+    print_at(term, r + 4, end, " bytes", 0x70);
+    print_at(term, r + 5, c + 3, "Heap free:", 0x70);
+    end = print_num_at(term, r + 5, c + 14, available, 0x70);
+    print_at(term, r + 5, end, " bytes", 0x70);
+    print_at(term, r + 6, c + 3, "Files:", 0x70);
+    end = print_num_at(term, r + 6, c + 14, file_count, 0x70);
+    print_at(term, r + 6, end, " of 16", 0x70);
+    print_at(term, r + 7, c + 3, "Data disk:", 0x70);
+    print_at(term, r + 7, c + 14, disk_present ? "found" : "not found", 0x70);
+    print_at(term, r + 8, c + 3, "Mouse:", 0x70);
+    print_at(term, r + 8, c + 14, mouse_present ? "found" : "not found", 0x70);
+    print_at(term, r + 9, c + 3, "Theme:", 0x70);
+    print_at(term, r + 9, c + 14, theme_names[theme], 0x70);
+}
+
+void draw_window(Terminal& term, int id, bool focused) {
+    int r = wins[id].row;
+    int c = wins[id].col;
+    int h = wins[id].h;
+    int w = wins[id].w;
+    draw_shadow(term, r, c, h, w);
+    draw_frame(term, r, c, h, w, 0x70, true);
+    unsigned char title_color = focused ? theme_title[theme] : 0x78;
+    if (drag_win == id) {
+        title_color = 0x4f;
+    }
+    fill_rect(term, r, c + 1, 1, w - 2, title_color);
+    put_at(term, r, c + 2, 0x04, title_color);
+    print_at(term, r, c + 4, win_titles[id], title_color);
+    print_at(term, r, c + w - 5, "[X]", 0x70);
+    if (id == 0) {
+        draw_calc_body(term, r, c);
+    } else {
+        draw_sysinfo_body(term, r, c);
+    }
+}
+
+const char* dino_px[4] = {
+    ".g.GGGG.",
+    "gGGGKGGG",
+    "GGggggGG",
+    ".GWGWGG."
+};
+
+unsigned char dino_color(char ch, unsigned char button_bg) {
+    if (ch == 'G') {
+        return 10;
+    }
+    if (ch == 'g') {
+        return 2;
+    }
+    if (ch == 'K') {
+        return 0;
+    }
+    if (ch == 'W') {
+        return 15;
+    }
+    return button_bg;
+}
+
+void draw_dino(Terminal& term, int row, int col, unsigned char button_bg) {
+    for (int pair = 0; pair < 2; pair++) {
+        for (int c = 0; c < 8; c++) {
+            unsigned char top = dino_color(dino_px[pair * 2][c], button_bg);
+            unsigned char bottom = dino_color(dino_px[pair * 2 + 1][c], button_bg);
+            unsigned char ch;
+            unsigned char attr;
+            if (top == bottom) {
+                if (top < 8) {
+                    ch = ' ';
+                    attr = top << 4;
+                } else {
+                    ch = 0xDB;
+                    attr = (button_bg << 4) | top;
+                }
+            } else if (bottom < 8) {
+                ch = 0xDF;
+                attr = (bottom << 4) | top;
+            } else if (top < 8) {
+                ch = 0xDC;
+                attr = (top << 4) | bottom;
+            } else {
+                ch = 0xDF;
+                attr = (button_bg << 4) | top;
+            }
+            put_at(term, row + pair, col + c, ch, attr);
+        }
+    }
+}
+
+void draw_start_button(Terminal& term, bool pressed) {
+    unsigned char face = pressed ? 0x0F : 0x70;
+    unsigned char button_bg = pressed ? 0 : 7;
+    fill_rect(term, 23, 0, 2, 17, face);
+    for (int r = 23; r <= 24; r++) {
+        put_at(term, r, 0, 0xDD, pressed ? 0x08 : 0x7F);
+        put_at(term, r, 16, 0xDE, pressed ? 0x07 : 0x70);
+    }
+    draw_dino(term, 23, 2, button_bg);
+    int name_length = text_length(os_name);
+    if (name_length > 5) {
+        name_length = 5;
+    }
+    for (int i = 0; i < name_length; i++) {
+        put_at(term, 23, 11 + i, os_name[i], pressed ? 0x08 : 0x78);
+    }
+    print_at(term, 24, 11, "Start", face);
 }
 
 void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
@@ -2464,7 +2809,7 @@ void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
     unsigned char bg = desk_color & 0xF0;
     unsigned char accent = theme_title[theme];
 
-    fill_rect(term, 0, 0, 24, 80, desk_color);
+    fill_rect(term, 0, 0, 23, 80, desk_color);
 
     const char* mark[5] = {
         "#   #   #####   #####",
@@ -2483,7 +2828,7 @@ void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
     }
 
     for (int i = 0; i < NUM_APPS; i++) {
-        int top = 1 + i * 4;
+        int top = i * 4;
         unsigned char art_color = bg | art_fg[i];
         print_at(term, top, 3, art_top[i], art_color);
         print_at(term, top + 1, 3, art_mid[i], art_color);
@@ -2493,24 +2838,40 @@ void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
     }
 
     print_at(term, 1, 14, "Click an icon, then double-click it (or press Enter) to open.", bg | 0x0F);
-    print_at(term, 2, 14, "Up/Down: choose    S: Start menu    R: restart", bg | 0x0F);
+    print_at(term, 2, 14, "Up/Down: choose   S: Start   Tab: switch window   R: restart", bg | 0x0F);
     if (disk_present) {
-        print_at(term, 22, 14, "Data disk: found", bg | 0x0F);
+        print_at(term, 21, 14, "Data disk: found", bg | 0x0F);
     } else {
-        print_at(term, 22, 14, "Data disk: not found - notes will not be saved", bg | 0x0E);
+        print_at(term, 21, 14, "Data disk: not found - notes will not be saved", bg | 0x0E);
     }
     if (mouse_present) {
-        print_at(term, 23, 14, "Mouse: found", bg | 0x0F);
+        print_at(term, 22, 14, "Mouse: found", bg | 0x0F);
     } else {
-        print_at(term, 23, 14, "Mouse: not found - use the keyboard", bg | 0x0E);
+        print_at(term, 22, 14, "Mouse: not found - use the keyboard", bg | 0x0E);
     }
 
-    fill_rect(term, 24, 0, 1, 80, 0x70);
-    print_at(term, 24, 0, " ", menu_open ? 0x0F : 0x70);
-    put_at(term, 24, 1, 0x04, menu_open ? 0x0F : 0x70);
-    print_at(term, 24, 2, " Start ", menu_open ? 0x0F : 0x70);
-    put_at(term, 24, 9, 0xDD, 0x78);
+    fill_rect(term, 23, 0, 2, 80, 0x70);
+    draw_start_button(term, menu_open);
     put_at(term, 24, 72, 0x0D, 0x70);
+
+    int button_slot = 0;
+    for (int id = 0; id < 2; id++) {
+        if (wins[id].open) {
+            int x = 19 + button_slot * 15;
+            unsigned char button_color = (id == front_window()) ? 0x0F : 0x70;
+            fill_rect(term, 23, x, 2, 14, button_color);
+            put_at(term, 24, x + 1, 0x04, button_color);
+            print_at(term, 24, x + 3, win_titles[id], button_color);
+            button_slot++;
+        }
+    }
+
+    for (int k = 0; k < 2; k++) {
+        int id = win_order[k];
+        if (wins[id].open) {
+            draw_window(term, id, id == front_window());
+        }
+    }
 
     if (menu_open) {
         draw_start_menu(term, menu_sel);
@@ -3545,7 +3906,7 @@ int icon_at(int col, int row) {
         return -1;
     }
     for (int i = 0; i < NUM_APPS; i++) {
-        int top = 1 + i * 4;
+        int top = i * 4;
         if (row >= top && row <= top + 2) {
             return i;
         }
@@ -3577,6 +3938,8 @@ void run_desktop(Terminal& term) {
     int menu_sel = 0;
     unsigned int last_click_tick = 0;
     int last_click_icon = -1;
+    int grab_row = 0;
+    int grab_col = 0;
     while (true) {
         hide_cursor();
         pointer_row = -1;
@@ -3592,13 +3955,40 @@ void run_desktop(Terminal& term) {
                 pointer_update(term);
             }
             mouse_listening = mouse_present;
+            wake_on_second = wins[1].open;
             char c = read_key();
+            wake_on_second = false;
             mouse_listening = false;
 
+            int front = front_window();
             int action = -1;
 
-            if (c == 6) {
-                if (menu_open) {
+            if (c == 7) {
+                redraw = true;
+            } else if (c == 6) {
+                if (drag_win != -1) {
+                    int new_row = mouse_y / 16 - grab_row;
+                    int new_col = mouse_x / 9 - grab_col;
+                    int max_row = 23 - wins[drag_win].h;
+                    int max_col = 79 - wins[drag_win].w;
+                    if (new_row < 1) {
+                        new_row = 1;
+                    }
+                    if (new_row > max_row) {
+                        new_row = max_row;
+                    }
+                    if (new_col < 0) {
+                        new_col = 0;
+                    }
+                    if (new_col > max_col) {
+                        new_col = max_col;
+                    }
+                    if (new_row != wins[drag_win].row || new_col != wins[drag_win].col) {
+                        wins[drag_win].row = new_row;
+                        wins[drag_win].col = new_col;
+                        redraw = true;
+                    }
+                } else if (menu_open) {
                     int item = menu_item_at(mouse_x / 9, mouse_y / 16);
                     if (item != -1 && item != menu_sel) {
                         menu_sel = item;
@@ -3608,10 +3998,23 @@ void run_desktop(Terminal& term) {
             } else if (c == 5) {
                 int col = mouse_x / 9;
                 int row = mouse_y / 16;
-                if (row == 24 && col <= 8) {
-                    menu_open = !menu_open;
-                    menu_sel = 0;
-                    beep(1000, 2);
+                if (drag_win != -1) {
+                    drag_win = -1;
+                    beep(800, 2);
+                    redraw = true;
+                } else if (row >= 23) {
+                    if (col <= 16) {
+                        menu_open = !menu_open;
+                        menu_sel = 0;
+                        beep(1000, 2);
+                    } else {
+                        menu_open = false;
+                        int tab = taskbar_window_at(col);
+                        if (tab != -1) {
+                            bring_to_front(tab);
+                            beep(1000, 2);
+                        }
+                    }
                     redraw = true;
                 } else if (menu_open) {
                     int item = menu_item_at(col, row);
@@ -3621,18 +4024,41 @@ void run_desktop(Terminal& term) {
                         action = item;
                     }
                 } else {
-                    int icon = icon_at(col, row);
-                    if (icon != -1) {
-                        if (icon == last_click_icon && ticks - last_click_tick < 50) {
-                            last_click_icon = -1;
-                            action = icon;
-                        } else {
-                            selected = icon;
-                            last_click_icon = icon;
-                            last_click_tick = ticks;
-                            beep(1000, 2);
-                        }
+                    int hit = window_at(col, row);
+                    if (hit != -1) {
+                        bring_to_front(hit);
                         redraw = true;
+                        if (row == wins[hit].row) {
+                            if (col >= wins[hit].col + wins[hit].w - 5 && col <= wins[hit].col + wins[hit].w - 3) {
+                                wins[hit].open = false;
+                                beep(700, 2);
+                            } else {
+                                drag_win = hit;
+                                grab_row = row - wins[hit].row;
+                                grab_col = col - wins[hit].col;
+                                beep(900, 2);
+                            }
+                        } else if (hit == 0) {
+                            char key = calc_button_at(col, row, wins[0].col, wins[0].row);
+                            if (key != 0) {
+                                calc_press(key);
+                                beep(1200, 1);
+                            }
+                        }
+                    } else {
+                        int icon = icon_at(col, row);
+                        if (icon != -1) {
+                            if (icon == last_click_icon && ticks - last_click_tick < 50) {
+                                last_click_icon = -1;
+                                action = icon;
+                            } else {
+                                selected = icon;
+                                last_click_icon = icon;
+                                last_click_tick = ticks;
+                                beep(1000, 2);
+                            }
+                            redraw = true;
+                        }
                     }
                 }
             } else if (menu_open) {
@@ -3640,11 +4066,11 @@ void run_desktop(Terminal& term) {
                     menu_open = false;
                     redraw = true;
                 } else if (c == 1 || c == 3) {
-                    menu_sel = (menu_sel + 7) % 8;
+                    menu_sel = (menu_sel + 8) % 9;
                     beep(1000, 2);
                     redraw = true;
                 } else if (c == 2 || c == 4) {
-                    menu_sel = (menu_sel + 1) % 8;
+                    menu_sel = (menu_sel + 1) % 9;
                     beep(1000, 2);
                     redraw = true;
                 } else if (c == '\n') {
@@ -3652,6 +4078,52 @@ void run_desktop(Terminal& term) {
                     action = menu_sel;
                     redraw = true;
                 }
+            } else if (drag_win != -1 && c == 27) {
+                drag_win = -1;
+                redraw = true;
+            } else if (front != -1 && c == 27) {
+                wins[front].open = false;
+                beep(700, 2);
+                redraw = true;
+            } else if (front != -1 && c == '\t') {
+                for (int k = 0; k < 2; k++) {
+                    if (wins[win_order[k]].open) {
+                        bring_to_front(win_order[k]);
+                        break;
+                    }
+                }
+                beep(1000, 2);
+                redraw = true;
+            } else if (front != -1 && c >= 1 && c <= 4) {
+                int new_row = wins[front].row;
+                int new_col = wins[front].col;
+                if (c == 1) {
+                    new_row--;
+                } else if (c == 2) {
+                    new_row++;
+                } else if (c == 3) {
+                    new_col = new_col - 2;
+                } else {
+                    new_col = new_col + 2;
+                }
+                if (new_row < 1) {
+                    new_row = 1;
+                }
+                if (new_row > 23 - wins[front].h) {
+                    new_row = 23 - wins[front].h;
+                }
+                if (new_col < 0) {
+                    new_col = 0;
+                }
+                if (new_col > 79 - wins[front].w) {
+                    new_col = 79 - wins[front].w;
+                }
+                wins[front].row = new_row;
+                wins[front].col = new_col;
+                redraw = true;
+            } else if (front == 0 && is_calc_key(c)) {
+                calc_press(c);
+                redraw = true;
             } else if (c == 's' || c == 'S' || c == '\t') {
                 menu_open = true;
                 menu_sel = 0;
@@ -3673,10 +4145,16 @@ void run_desktop(Terminal& term) {
             }
 
             if (action != -1) {
-                if (action <= 5) {
+                if (action == 2) {
+                    open_window(0);
+                    beep(1400, 4);
+                } else if (action == 6) {
+                    open_window(1);
+                    beep(1400, 4);
+                } else if (action <= 5) {
                     selected = action;
                     open_app(term, action);
-                } else if (action == 6) {
+                } else if (action == 7) {
                     restart_system(term);
                 } else {
                     shut_down(term);
