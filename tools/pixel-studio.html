@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XIE pixel studio</title>
+<meta name="claude:search" content="A pixel art editor styled like a Windows 95 program. Draw small logos and icons on a grid with the 16 classic VGA colors, preview them on a mock Start button, and copy them out as C++ arrays. It also warns about pixel pairs that a text-mode screen cannot show. Also called a sprite editor or icon maker.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+<style>
+/* Plan: one committed Windows 95 world (teal desktop, gray chrome, navy title bar).
+   Layout: tools and colours left, the big grid in the middle, previews and code on the right. */
+:root {
+  --desk: #008080;
+  --face: #c0c0c0;
+  --hi: #ffffff;
+  --shade: #808080;
+  --ink: #000000;
+  --title: #000080;
+  --warn: #c00000;
+  --ui: Tahoma, "Segoe UI", Verdana, Geneva, sans-serif;
+  --mono: "VT323", "Courier New", monospace;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--desk);
+  color: var(--ink);
+  font: 13px/1.4 var(--ui);
+  padding: 16px;
+  overflow: auto;
+}
+.win {
+  max-width: 1120px;
+  margin: 0 auto;
+  background: var(--face);
+  padding: 3px;
+  box-shadow: inset -1px -1px #000, inset 1px 1px #dfdfdf, inset -2px -2px var(--shade), inset 2px 2px var(--hi), 4px 4px 0 rgba(0,0,0,.35);
+}
+.title {
+  background: var(--title);
+  color: #fff;
+  font-weight: 700;
+  padding: 3px 8px;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  text-wrap: balance;
+}
+.body {
+  display: grid;
+  grid-template-columns: 206px minmax(0, 1fr) 356px;
+  gap: 10px;
+  padding: 10px;
+  align-items: start;
+}
+@media (max-width: 980px) { .body { grid-template-columns: minmax(0, 1fr); } }
+.col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.group {
+  border: 1px solid var(--shade);
+  box-shadow: 1px 1px 0 var(--hi), inset 1px 1px 0 var(--hi);
+  padding: 12px 10px 10px;
+  margin: 0;
+  min-width: 0;
+}
+.group > legend { padding: 0 4px; font-weight: 700; }
+.btn {
+  font: inherit;
+  color: var(--ink);
+  background: var(--face);
+  border: 0;
+  padding: 5px 10px;
+  min-height: 28px;
+  cursor: pointer;
+  box-shadow: inset -1px -1px #000, inset 1px 1px #dfdfdf, inset -2px -2px var(--shade), inset 2px 2px var(--hi);
+}
+.btn:active, .btn[aria-pressed="true"] {
+  box-shadow: inset 1px 1px #000, inset -1px -1px #dfdfdf, inset 2px 2px var(--shade), inset -2px -2px var(--hi);
+  padding: 6px 9px 4px 11px;
+}
+.btn:disabled { color: var(--shade); cursor: default; text-shadow: 1px 1px 0 var(--hi); }
+.btn:focus-visible, .sw:focus-visible, input:focus-visible, textarea:focus-visible { outline: 1px dotted #000; outline-offset: -5px; }
+.sw:focus-visible { outline: 2px solid #ff0; outline-offset: 1px; }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.pal { display: grid; grid-template-columns: repeat(8, 1fr); gap: 3px; }
+.sw {
+  aspect-ratio: 1;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  position: relative;
+  box-shadow: inset 1px 1px #000, inset -1px -1px var(--hi), inset 2px 2px var(--shade);
+}
+.sw[aria-pressed="true"] { outline: 2px solid var(--title); outline-offset: 1px; }
+.sw span { position: absolute; left: 2px; bottom: 0; font: 11px/1 var(--mono); mix-blend-mode: normal; }
+.sw.clear {
+  background: repeating-conic-gradient(#b4b4b4 0 25%, #c8c8c8 0 50%) 0 0 / 10px 10px;
+}
+.readout { margin-top: 8px; display: flex; align-items: center; gap: 8px; }
+.chip { width: 22px; height: 22px; box-shadow: inset 1px 1px var(--shade), inset -1px -1px var(--hi); flex: none; }
+.well {
+  background: var(--shade);
+  padding: 10px;
+  overflow: auto;
+  box-shadow: inset 1px 1px #000, inset -1px -1px var(--hi), inset 2px 2px #404040;
+  display: flex;
+  justify-content: center;
+}
+#cv { touch-action: none; cursor: crosshair; display: block; max-width: none; }
+.hint { margin: 8px 2px 0; }
+.num { width: 52px; font: inherit; padding: 3px 4px; background: #fff; border: 0; box-shadow: inset 1px 1px #000, inset -1px -1px var(--hi), inset 2px 2px var(--shade); }
+label { display: inline-flex; gap: 6px; align-items: center; }
+.pv { display: flex; flex-direction: column; gap: 10px; }
+.pv figure { margin: 0; }
+.pv figcaption { margin-bottom: 4px; }
+.pv canvas { display: block; image-rendering: pixelated; max-width: 100%; height: auto; box-shadow: 0 0 0 1px #000; }
+.check { padding: 6px 8px; margin-top: 2px; box-shadow: inset 1px 1px var(--shade), inset -1px -1px var(--hi); background: #fff; }
+.check.bad { color: var(--warn); }
+.check b { display: block; }
+textarea {
+  width: 100%;
+  font: 16px/1.15 var(--mono);
+  padding: 6px;
+  background: #fff;
+  color: #000;
+  border: 0;
+  resize: vertical;
+  box-shadow: inset 1px 1px #000, inset -1px -1px var(--hi), inset 2px 2px var(--shade);
+}
+pre.helper {
+  margin: 8px 0 0;
+  padding: 6px;
+  font: 16px/1.15 var(--mono);
+  background: #fff;
+  overflow-x: auto;
+  box-shadow: inset 1px 1px #000, inset -1px -1px var(--hi), inset 2px 2px var(--shade);
+}
+.status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 10px 8px;
+}
+.status > div { padding: 2px 8px; box-shadow: inset 1px 1px var(--shade), inset -1px -1px var(--hi); flex: 1 1 auto; min-width: 0; }
+.status .grow { flex: 3 1 260px; }
+.small { font-size: 12px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<main class="win" aria-label="XIE pixel studio">
+  <div class="title">&#9670; XIE pixel studio</div>
+  <div class="body">
+
+    <div class="col">
+      <fieldset class="group">
+        <legend>Tools</legend>
+        <div class="grid2" role="group" aria-label="Drawing tools">
+          <button class="btn" id="t-pencil" type="button" aria-pressed="true">Pencil (P)</button>
+          <button class="btn" id="t-eraser" type="button" aria-pressed="false">Eraser (E)</button>
+          <button class="btn" id="t-fill" type="button" aria-pressed="false">Fill (F)</button>
+          <button class="btn" id="t-pick" type="button" aria-pressed="false">Picker (I)</button>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn" id="mirror" type="button" aria-pressed="false" style="width:100%">Mirror left/right (M)</button>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Colours</legend>
+        <div class="pal" id="pal" role="group" aria-label="The 16 VGA colours"></div>
+        <div class="row" style="margin-top:6px">
+          <button class="sw clear" id="sw-clear" type="button" aria-pressed="false" aria-label="Button colour (transparent)" title="Button colour: shows the button behind the logo" style="width:28px;height:28px"></button>
+          <span class="small">Button colour (transparent)</span>
+        </div>
+        <div class="readout"><span class="chip" id="chip"></span><span id="colname"></span></div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Canvas size</legend>
+        <div class="row">
+          <label for="w">W <input class="num" id="w" type="number" min="1" max="32" value="8"></label>
+          <label for="h">H <input class="num" id="h" type="number" min="1" max="32" value="4"></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn" type="button" data-size="8,4">Start logo 8&times;4</button>
+          <button class="btn" type="button" data-size="5,6">Icon 5&times;6</button>
+          <button class="btn" type="button" data-size="16,16">16&times;16</button>
+        </div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>Edit</legend>
+        <div class="grid2">
+          <button class="btn" id="undo" type="button">Undo (Z)</button>
+          <button class="btn" id="redo" type="button">Redo (Y)</button>
+          <button class="btn" id="flip" type="button">Flip &harr;</button>
+          <button class="btn" id="clear" type="button">Clear</button>
+        </div>
+        <div class="row" style="margin-top:6px">
+          <button class="btn" id="dino" type="button" style="width:100%">Load the dino logo</button>
+        </div>
+      </fieldset>
+    </div>
+
+    <div class="col">
+      <div class="well"><canvas id="cv" aria-label="Pixel grid. Left click draws, right click erases."></canvas></div>
+      <p class="hint small">Left-click draws, right-click erases, and you can drag. Thick lines mark the text characters: the two pixels between thick lines share one character on the XIE screen. A red dashed box means that pair can't be shown (see the check on the right).</p>
+    </div>
+
+    <div class="col">
+      <fieldset class="group">
+        <legend>Preview on the Start button</legend>
+        <div class="pv">
+          <figure><figcaption class="small">Raised (menu closed)</figcaption><canvas id="pv1"></canvas></figure>
+          <figure><figcaption class="small">Pressed (menu open)</figcaption><canvas id="pv2"></canvas></figure>
+        </div>
+        <div class="check" id="check" role="status"></div>
+      </fieldset>
+
+      <fieldset class="group">
+        <legend>C++ code for kernel.cpp</legend>
+        <textarea id="code" rows="8" spellcheck="false" aria-label="C++ array. Edit it and press Load from text to change the drawing."></textarea>
+        <div class="row" style="margin-top:6px">
+          <button class="btn" id="copy" type="button">Copy code</button>
+          <button class="btn" id="load" type="button">Load from text</button>
+        </div>
+        <p class="small" style="margin:8px 0 0">&ldquo;.&rdquo; is the button colour. Digits 0-9 and letters a-f are VGA colour numbers 0 to 15. Paste in the helper once, next to your drawing code:</p>
+<pre class="helper" id="helper">unsigned char px_color(char ch, unsigned char button_bg) {
+    if (ch &gt;= '0' &amp;&amp; ch &lt;= '9') return ch - '0';
+    if (ch &gt;= 'a' &amp;&amp; ch &lt;= 'f') return ch - 'a' + 10;
+    return button_bg;
+}</pre>
+        <div class="row" style="margin-top:6px">
+          <button class="btn" id="copyhelper" type="button">Copy helper</button>
+        </div>
+      </fieldset>
+    </div>
+  </div>
+  <div class="status">
+    <div class="grow" id="st-tool"></div>
+    <div id="st-pos" style="text-align:right">Pixel: -</div>
+    <div id="st-msg" aria-live="polite" style="min-width:150px"></div>
+  </div>
+</main>
+
+<script>
+(function () {
+  var VGA = ['#000000','#0000AA','#00AA00','#00AAAA','#AA0000','#AA00AA','#AA5500','#AAAAAA','#555555','#5555FF','#55FF55','#55FFFF','#FF5555','#FF55FF','#FFFF55','#FFFFFF'];
+  var NAMES = ['Black','Blue','Green','Cyan','Red','Magenta','Brown','Light gray','Dark gray','Light blue','Light green','Light cyan','Light red','Light magenta','Yellow','White'];
+  var DINO = ['.2.aaaa.', '2aaa0aaa', 'aa2222aa', '.afafaa.'];
+  var KEY = 'xie-pixel-studio-v1';
+  function $(id) { return document.getElementById(id); }
+
+  var W = 8, H = 4, grid = [];
+  var tool = 'pencil', color = 10, mirror = false;
+  var undoS = [], redoS = [];
+  var painting = false, dirty = false, paintVal = 0, startSnap = '';
+  var cell = 40;
+
+  var cv = $('cv'), g = cv.getContext('2d');
+
+  /* ---------- helpers ---------- */
+  function hex(v) { return v < 0 ? '.' : v.toString(16); }
+  function charToVal(ch) {
+    if (ch === 'G') return 10;
+    if (ch === 'g') return 2;
+    if (ch === 'K') return 0;
+    if (ch === 'W') return 15;
+    if (/[0-9a-fA-F]/.test(ch)) return parseInt(ch, 16);
+    return -1;
+  }
+  function fromRows(rows) {
+    H = Math.min(32, rows.length);
+    W = 1;
+    rows.slice(0, H).forEach(function (r) { W = Math.max(W, Math.min(32, r.length)); });
+    grid = new Array(W * H).fill(-1);
+    rows.slice(0, H).forEach(function (r, y) {
+      for (var x = 0; x < Math.min(W, r.length); x++) grid[y * W + x] = charToVal(r[x]);
+    });
+  }
+  function snap() { return JSON.stringify({ W: W, H: H, g: grid }); }
+  function restore(s) {
+    var o = JSON.parse(s);
+    W = o.W; H = o.H; grid = o.g;
+  }
+  function save() {
+    try { localStorage.setItem(KEY, snap()); } catch (e) { /* storage may be unavailable */ }
+  }
+  function pushUndo(s) {
+    undoS.push(s);
+    if (undoS.length > 100) undoS.shift();
+    redoS = [];
+  }
+  function say(t) {
+    $('st-msg').textContent = t;
+    clearTimeout(say.t);
+    say.t = setTimeout(function () { $('st-msg').textContent = ''; }, 2600);
+  }
+
+  /* ---------- text-mode rules ---------- */
+  function conflicts() {
+    var out = [];
+    for (var y = 0; y + 1 < H; y += 2) {
+      for (var x = 0; x < W; x++) {
+        var t = grid[y * W + x], b = grid[(y + 1) * W + x];
+        if (t >= 8 && b >= 8 && t !== b) out.push([x, y]);
+      }
+    }
+    return out;
+  }
+  function shown(x, y, bg) {
+    var v = grid[y * W + x];
+    var c = v < 0 ? bg : v;
+    if (y % 2 === 1) {
+      var t = grid[(y - 1) * W + x];
+      if (t >= 8 && v >= 8 && t !== v) c = bg;
+    }
+    return c;
+  }
+
+  /* ---------- drawing the editor grid ---------- */
+  function sizeCell() {
+    var availW = Math.max(180, Math.min(520, window.innerWidth - 80));
+    cell = Math.max(8, Math.min(56, Math.floor(Math.min(availW / W, 420 / H))));
+  }
+  function drawMain() {
+    sizeCell();
+    cv.width = W * cell;
+    cv.height = H * cell;
+    var x, y, v;
+    for (y = 0; y < H; y++) {
+      for (x = 0; x < W; x++) {
+        v = grid[y * W + x];
+        if (v < 0) {
+          g.fillStyle = '#c8c8c8';
+          g.fillRect(x * cell, y * cell, cell, cell);
+          g.fillStyle = '#b0b0b0';
+          var hf = cell / 2;
+          g.fillRect(x * cell, y * cell, hf, hf);
+          g.fillRect(x * cell + hf, y * cell + hf, hf, hf);
+        } else {
+          g.fillStyle = VGA[v];
+          g.fillRect(x * cell, y * cell, cell, cell);
+        }
+      }
+    }
+    g.lineWidth = 1;
+    g.strokeStyle = 'rgba(0,0,0,0.22)';
+    g.beginPath();
+    for (x = 0; x <= W; x++) { g.moveTo(x * cell + 0.5, 0); g.lineTo(x * cell + 0.5, H * cell); }
+    for (y = 1; y < H; y += 2) { g.moveTo(0, y * cell + 0.5); g.lineTo(W * cell, y * cell + 0.5); }
+    g.stroke();
+    g.lineWidth = 3;
+    g.strokeStyle = 'rgba(0,0,0,0.75)';
+    g.beginPath();
+    for (y = 0; y <= H; y += 2) { g.moveTo(0, Math.min(y * cell, H * cell - 1.5)); g.lineTo(W * cell, Math.min(y * cell, H * cell - 1.5)); }
+    g.stroke();
+    var bad = conflicts();
+    g.lineWidth = 3;
+    g.strokeStyle = '#ff2020';
+    g.setLineDash([7, 4]);
+    bad.forEach(function (p) { g.strokeRect(p[0] * cell + 3, p[1] * cell + 3, cell - 6, cell * 2 - 6); });
+    g.setLineDash([]);
+  }
+
+  /* ---------- Start button previews ---------- */
+  function drawBtn(canvas, pressed) {
+    var cols = W + 9, rows = Math.ceil(H / 2);
+    var bg = pressed ? 0 : 7;
+    var pw = cols * 9, ph = rows * 16;
+    canvas.width = pw; canvas.height = ph;
+    canvas.style.width = Math.min(pw * 2, 330) + 'px';
+    var c = canvas.getContext('2d');
+    c.fillStyle = pressed ? '#000000' : '#AAAAAA';
+    c.fillRect(0, 0, pw, ph);
+    c.fillStyle = pressed ? '#555555' : '#FFFFFF';
+    c.fillRect(0, 0, 5, ph);
+    c.fillStyle = pressed ? '#AAAAAA' : '#000000';
+    c.fillRect(pw - 5, 0, 5, ph);
+    for (var y = 0; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        c.fillStyle = VGA[shown(x, y, bg)];
+        c.fillRect((2 + x) * 9, y * 8, 9, 8);
+      }
+    }
+    c.font = '17px VT323, monospace';
+    c.textBaseline = 'alphabetic';
+    var lx = (3 + W) * 9;
+    c.fillStyle = '#555555';
+    'XIE'.split('').forEach(function (ch, i) { c.fillText(ch, lx + i * 9 + 1, 13); });
+    c.fillStyle = pressed ? '#FFFFFF' : '#000000';
+    'Start'.split('').forEach(function (ch, i) { c.fillText(ch, lx + i * 9 + 1, 29); });
+  }
+
+  /* ---------- export ---------- */
+  function exportCode() {
+    var rows = [];
+    for (var y = 0; y < H; y++) {
+      var s = '';
+      for (var x = 0; x < W; x++) s += hex(grid[y * W + x]);
+      rows.push('    "' + s + '"');
+    }
+    return '// ' + W + ' wide x ' + H + ' tall. "." = button colour, 0-f = VGA colour\nconst char* logo_px[' + H + '] = {\n' + rows.join(',\n') + '\n};';
+  }
+
+  /* ---------- UI refresh ---------- */
+  function refresh(skipCode) {
+    drawMain();
+    drawBtn($('pv1'), false);
+    drawBtn($('pv2'), true);
+    var bad = conflicts();
+    var chk = $('check');
+    var msg;
+    if (H % 2 === 1) {
+      msg = '<b>Height is odd.</b>Two pixels share one character, so use an even height. The last row would sit on its own.';
+      chk.className = 'check bad';
+    } else if (bad.length) {
+      msg = '<b>' + bad.length + ' pixel pair' + (bad.length > 1 ? 's' : '') + " can't be shown.</b>A character holds one bright colour (8 to 15) over a dark one (0 to 7). Two different bright colours in one pair lose the lower pixel, as in the previews.";
+      chk.className = 'check bad';
+    } else {
+      msg = '<b>Text-mode check: all good.</b>Every pixel pair can be drawn on the XIE screen.';
+      chk.className = 'check';
+    }
+    chk.innerHTML = msg;
+    if (!skipCode && document.activeElement !== $('code')) $('code').value = exportCode();
+    $('w').value = W; $('h').value = H;
+    $('undo').disabled = !undoS.length;
+    $('redo').disabled = !redoS.length;
+    var tools = { pencil: 't-pencil', eraser: 't-eraser', fill: 't-fill', pick: 't-pick' };
+    Object.keys(tools).forEach(function (k) { $(tools[k]).setAttribute('aria-pressed', String(tool === k)); });
+    $('mirror').setAttribute('aria-pressed', String(mirror));
+    var sws = document.querySelectorAll('#pal .sw');
+    for (var i = 0; i < sws.length; i++) sws[i].setAttribute('aria-pressed', String(color === i));
+    $('sw-clear').setAttribute('aria-pressed', String(color === -1));
+    $('chip').style.background = color < 0 ? 'repeating-conic-gradient(#b4b4b4 0 25%, #c8c8c8 0 50%) 0 0 / 8px 8px' : VGA[color];
+    $('colname').textContent = color < 0 ? 'Button colour (.)' : color + ' (' + hex(color) + '): ' + NAMES[color];
+    var tn = { pencil: 'Pencil', eraser: 'Eraser', fill: 'Fill', pick: 'Picker' }[tool];
+    $('st-tool').textContent = tn + (mirror ? ' + mirror' : '') + '  |  ' + W + ' x ' + H + ' pixels';
+  }
+
+  /* ---------- painting ---------- */
+  function setPx(x, y, v) {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    if (grid[y * W + x] !== v) { grid[y * W + x] = v; dirty = true; }
+  }
+  function paint(x, y, v) {
+    setPx(x, y, v);
+    if (mirror) setPx(W - 1 - x, y, v);
+  }
+  function flood(x, y, v) {
+    var target = grid[y * W + x];
+    if (target === v) return;
+    var stack = [[x, y]];
+    while (stack.length) {
+      var p = stack.pop(), px = p[0], py = p[1];
+      if (px < 0 || py < 0 || px >= W || py >= H) continue;
+      if (grid[py * W + px] !== target) continue;
+      grid[py * W + px] = v; dirty = true;
+      stack.push([px + 1, py], [px - 1, py], [px, py + 1], [px, py - 1]);
+    }
+  }
+  function cellAt(e) {
+    var r = cv.getBoundingClientRect();
+    var sx = cv.width / r.width, sy = cv.height / r.height;
+    return [Math.floor((e.clientX - r.left) * sx / cell), Math.floor((e.clientY - r.top) * sy / cell)];
+  }
+  function applyAt(x, y, erase) {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    var v = (erase || tool === 'eraser') ? -1 : color;
+    if (tool === 'pick' && !erase) { color = grid[y * W + x]; refresh(true); return; }
+    if (tool === 'fill' && !erase) {
+      flood(x, y, v);
+      if (mirror && grid[y * W + (W - 1 - x)] !== v) flood(W - 1 - x, y, v);
+      return;
+    }
+    paint(x, y, v);
+  }
+  cv.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  cv.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    cv.setPointerCapture(e.pointerId);
+    painting = true; dirty = false;
+    startSnap = snap();
+    var p = cellAt(e);
+    applyAt(p[0], p[1], e.button === 2);
+    paintVal = e.button === 2 ? 1 : 0;
+    refresh(true);
+  });
+  cv.addEventListener('pointermove', function (e) {
+    var p = cellAt(e);
+    $('st-pos').textContent = (p[0] >= 0 && p[1] >= 0 && p[0] < W && p[1] < H) ? 'Pixel: ' + p[0] + ', ' + p[1] + '  (character row ' + Math.floor(p[1] / 2) + ')' : 'Pixel: -';
+    if (!painting) return;
+    if (tool === 'pencil' || tool === 'eraser' || paintVal === 1) {
+      applyAt(p[0], p[1], paintVal === 1);
+      refresh(true);
+    }
+  });
+  function endStroke() {
+    if (!painting) return;
+    painting = false;
+    if (dirty) { pushUndo(startSnap); save(); refresh(false); }
+  }
+  cv.addEventListener('pointerup', endStroke);
+  cv.addEventListener('pointercancel', endStroke);
+  cv.addEventListener('pointerleave', function () { if (!painting) $('st-pos').textContent = 'Pixel: -'; });
+
+  /* ---------- controls ---------- */
+  function change(fn) {
+    var before = snap();
+    fn();
+    if (snap() !== before) { pushUndo(before); save(); }
+    refresh(false);
+  }
+  function resize(nw, nh) {
+    nw = Math.max(1, Math.min(32, nw | 0)); nh = Math.max(1, Math.min(32, nh | 0));
+    change(function () {
+      var ng = new Array(nw * nh).fill(-1);
+      for (var y = 0; y < Math.min(H, nh); y++) for (var x = 0; x < Math.min(W, nw); x++) ng[y * nw + x] = grid[y * W + x];
+      W = nw; H = nh; grid = ng;
+    });
+  }
+  var pal = $('pal');
+  VGA.forEach(function (c, i) {
+    var b = document.createElement('button');
+    b.type = 'button'; b.className = 'sw'; b.style.background = c;
+    b.setAttribute('aria-label', i + ': ' + NAMES[i]);
+    b.title = i + ' (' + hex(i) + '): ' + NAMES[i];
+    var s = document.createElement('span'); s.textContent = hex(i);
+    s.style.color = (i === 7 || i >= 9 && i !== 1 || i === 15) ? '#000' : '#fff';
+    b.appendChild(s);
+    b.addEventListener('click', function () { color = i; if (tool === 'eraser' || tool === 'pick') tool = 'pencil'; refresh(true); });
+    pal.appendChild(b);
+  });
+  $('sw-clear').addEventListener('click', function () { color = -1; if (tool === 'eraser' || tool === 'pick') tool = 'pencil'; refresh(true); });
+  [['t-pencil', 'pencil'], ['t-eraser', 'eraser'], ['t-fill', 'fill'], ['t-pick', 'pick']].forEach(function (p) {
+    $(p[0]).addEventListener('click', function () { tool = p[1]; refresh(true); });
+  });
+  $('mirror').addEventListener('click', function () { mirror = !mirror; refresh(true); });
+  $('w').addEventListener('change', function () { resize(+$('w').value || W, H); });
+  $('h').addEventListener('change', function () { resize(W, +$('h').value || H); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-size]'), function (b) {
+    b.addEventListener('click', function () { var s = b.getAttribute('data-size').split(','); resize(+s[0], +s[1]); });
+  });
+  function doUndo() {
+    if (!undoS.length) return;
+    redoS.push(snap()); restore(undoS.pop()); save(); refresh(false);
+  }
+  function doRedo() {
+    if (!redoS.length) return;
+    undoS.push(snap()); restore(redoS.pop()); save(); refresh(false);
+  }
+  $('undo').addEventListener('click', doUndo);
+  $('redo').addEventListener('click', doRedo);
+  $('flip').addEventListener('click', function () {
+    change(function () {
+      var ng = grid.slice();
+      for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) ng[y * W + x] = grid[y * W + (W - 1 - x)];
+      grid = ng;
+    });
+  });
+  $('clear').addEventListener('click', function () { change(function () { grid = new Array(W * H).fill(-1); }); });
+  $('dino').addEventListener('click', function () { change(function () { fromRows(DINO); }); });
+  $('load').addEventListener('click', function () {
+    var t = $('code').value;
+    var m = t.match(/"([^"\n]*)"/g), rows;
+    if (m && m.length) rows = m.map(function (s) { return s.slice(1, -1); });
+    else rows = t.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(function (s) { return s && s.indexOf('//') !== 0; });
+    if (!rows.length) { say('Nothing to load. Paste rows in quotes.'); return; }
+    change(function () { fromRows(rows); });
+    $('code').blur();
+    refresh(false);
+    say('Loaded ' + W + ' x ' + H + ' from text.');
+  });
+  function copyText(text, ta) {
+    function fallback() {
+      try {
+        var t = ta || document.createElement('textarea');
+        if (!ta) { t.value = text; document.body.appendChild(t); }
+        t.select();
+        var ok = document.execCommand('copy');
+        if (!ta) document.body.removeChild(t);
+        say(ok ? 'Copied.' : 'Select the text and press Ctrl+C.');
+      } catch (e) { say('Select the text and press Ctrl+C.'); }
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { say('Copied.'); }, fallback);
+      } else { fallback(); }
+    } catch (e) { fallback(); }
+  }
+  $('copy').addEventListener('click', function () { copyText($('code').value, $('code')); });
+  $('copyhelper').addEventListener('click', function () { copyText($('helper').textContent); });
+
+  document.addEventListener('keydown', function (e) {
+    var tag = (e.target && e.target.tagName) || '';
+    if (tag === 'TEXTAREA' || tag === 'INPUT') return;
+    var k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); doUndo(); return; }
+    if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); doRedo(); return; }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (k === 'p') tool = 'pencil';
+    else if (k === 'e') tool = 'eraser';
+    else if (k === 'f') tool = 'fill';
+    else if (k === 'i') tool = 'pick';
+    else if (k === 'm') mirror = !mirror;
+    else if (k === 'z') { doUndo(); return; }
+    else if (k === 'y') { doRedo(); return; }
+    else return;
+    refresh(true);
+  });
+  window.addEventListener('resize', function () { refresh(true); });
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function () { refresh(true); });
+
+  /* ---------- start ---------- */
+  var loaded = false;
+  try {
+    var saved = localStorage.getItem(KEY);
+    if (saved) {
+      var o = JSON.parse(saved);
+      if (o && o.W >= 1 && o.W <= 32 && o.H >= 1 && o.H <= 32 && o.g && o.g.length === o.W * o.H) { restore(saved); loaded = true; }
+    }
+  } catch (e) { loaded = false; }
+  if (!loaded) fromRows(DINO);
+  refresh(false);
+})();
+</script>
+</body>
+</html>

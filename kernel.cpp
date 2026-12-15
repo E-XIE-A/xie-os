@@ -1,4 +1,22 @@
 #include "api.h"
+#include "gfx.h"
+#include "gfx_text.h"
+#include "gfx_shell.h"
+#include "gfx_dlg.h"
+#include "gfx_task.h"
+
+// ---- text-mode emulation inside the pixel screen ----
+volatile unsigned short* text_buf = (volatile unsigned short*)0xb8000;
+bool gfx_text_active = false;
+int gfx_text_caret_row = 0;
+int gfx_text_caret_col = 0;
+bool gfx_text_caret_on = false;
+
+void text_setup() {
+    if (gfx_ok) {
+        text_buf = gfx_text_shadow;
+    }
+}
 
 inline unsigned char inb(unsigned short port) {
     unsigned char value;
@@ -50,12 +68,14 @@ public:
     unsigned char color;
 
     void init() {
-        screen = (volatile unsigned short*)0xb8000;
+        screen = text_buf;
         color = 0x0f;
         clear();
     }
 
     void update_cursor() {
+        gfx_text_caret_row = row;
+        gfx_text_caret_col = col;
         unsigned short position = row * 80 + col;
         outb(0x3D4, 0x0F);
         outb(0x3D5, position & 0xFF);
@@ -167,6 +187,28 @@ extern "C" void keyboard_handler() {
 volatile unsigned int mouse_packets = 0;
 volatile int mouse_x = 360;
 volatile int mouse_y = 200;
+int text_col() {
+    if (co_current >= 0) {
+        return co_mx < 0 ? -1 : co_mx / 8;
+    }
+    if (gfx_text_active) {
+        int v = mouse_x - gfx_text_x;
+        return v < 0 ? -1 : v / 8;
+    }
+    return mouse_x / 9;
+}
+
+int text_row() {
+    if (co_current >= 0) {
+        return co_my < 0 ? -1 : co_my / 16;
+    }
+    if (gfx_text_active) {
+        int v = mouse_y - gfx_text_y;
+        return v < 0 ? -1 : v / 16;
+    }
+    return mouse_y / 16;
+}
+
 volatile int mouse_max_x = 719;
 volatile int mouse_max_y = 399;
 volatile int mouse_gain_num = 1;
@@ -176,6 +218,7 @@ volatile int mouse_frac_y = 0;
 volatile bool mouse_prev_left = false;
 volatile bool mouse_moved = false;
 volatile bool mouse_clicked = false;
+volatile bool mouse_released = false;
 volatile bool mouse_listening = false;
 volatile int mouse_cycle = 0;
 unsigned char mouse_bytes[3];
@@ -233,6 +276,9 @@ extern "C" void mouse_handler() {
                     bool left = (flags & 0x01) != 0;
                     if (left && !mouse_prev_left) {
                         mouse_clicked = true;
+                    }
+                    if (!left && mouse_prev_left) {
+                        mouse_released = true;
                     }
                     mouse_prev_left = left;
                 }
@@ -340,8 +386,15 @@ void beep(unsigned int frequency, unsigned int hundredths) {
 }
 
 void wait_ticks(unsigned int hundredths) {
+    if (co_current >= 0) {
+        co_sleep(hundredths);
+        return;
+    }
     unsigned int start = ticks;
     while (ticks - start < hundredths) {
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
         asm volatile ("hlt");
     }
 }
@@ -355,6 +408,7 @@ struct Task {
     char name[16];
     int cell_first;
     int cell_last;
+    volatile unsigned short* screen;
 };
 
 Task tasks[4];
@@ -389,7 +443,7 @@ const unsigned char theme_sel[NUM_THEMES]   = {0x2f, 0x1f, 0x4f, 0x3f, 0x1f, 0x2
 int clock_row = 0;
 
 void draw_clock() {
-    volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
+    volatile unsigned short* screen = text_buf;
     unsigned int seconds = ticks / 100;
     unsigned int minutes = (seconds / 60) % 100;
     seconds = seconds % 60;
@@ -461,10 +515,14 @@ void init_interrupts() {
 }
 
 volatile bool wake_on_second = false;
+volatile unsigned int wake_every_ticks = 100;
 volatile unsigned int wake_last = 0;
 
-char read_key() {
+char read_key_raw() {
     while (true) {
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
         asm volatile ("cli");
         if (key_head == key_tail) {
             if (mouse_listening) {
@@ -473,14 +531,19 @@ char read_key() {
                     asm volatile ("sti");
                     return 5;
                 }
+                if (mouse_released) {
+                    mouse_released = false;
+                    asm volatile ("sti");
+                    return 20;
+                }
                 if (mouse_moved) {
                     mouse_moved = false;
                     asm volatile ("sti");
                     return 6;
                 }
             }
-            if (wake_on_second && ticks / 100 != wake_last) {
-                wake_last = ticks / 100;
+            if (wake_on_second && ticks / wake_every_ticks != wake_last) {
+                wake_last = ticks / wake_every_ticks;
                 asm volatile ("sti");
                 return 7;
             }
@@ -537,7 +600,19 @@ char read_key() {
     }
 }
 
+// Used by every app and by the desktop. Inside a text-app window (co_current >= 0) the key comes from the
+// window's own event queue and the app yields to the desktop while it waits. Everywhere else it is the old blocking read.
+char read_key() {
+    if (co_current >= 0) {
+        return (char)co_read_key();
+    }
+    return read_key_raw();
+}
+
 char poll_key() {
+    if (co_current >= 0) {
+        return (char)co_poll_key();
+    }
     asm volatile ("cli");
     if (key_head == key_tail) {
         asm volatile ("sti");
@@ -1633,6 +1708,9 @@ void api_print_number(unsigned int number) {
 }
 
 unsigned int api_get_ticks() {
+    if (co_current >= 0) {
+        co_idle();
+    }
     return ticks;
 }
 
@@ -1654,7 +1732,7 @@ void run_program(Terminal& term, const char* name) {
         return;
     }
 
-    unsigned char* source = (unsigned char*)(0x20000 + slot * 2048);
+    unsigned char* source = (unsigned char*)(0x30000 + slot * 2048);
     unsigned char* target = (unsigned char*)0x400000;
     for (int i = 0; i < 2048; i++) {
         target[i] = source[i];
@@ -1681,6 +1759,7 @@ void init_tasks() {
         tasks[i].name[0] = 0;
         tasks[i].cell_first = 0;
         tasks[i].cell_last = 0;
+        tasks[i].screen = text_buf;
     }
     tasks[0].used = true;
     copy_text(tasks[0].name, "shell");
@@ -1696,7 +1775,7 @@ void task_exit() {
 }
 
 void task_spin() {
-    volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
+    volatile unsigned short* screen = tasks[current_task].screen;
     const char frames[4] = {'|', '/', '-', '\\'};
     while (true) {
         screen[72] = 0x0e00 | frames[(ticks / 10) % 4];
@@ -1704,7 +1783,7 @@ void task_spin() {
 }
 
 void task_count() {
-    volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
+    volatile unsigned short* screen = tasks[current_task].screen;
     unsigned int n = 0;
     unsigned int last = ticks;
     while (true) {
@@ -1721,7 +1800,7 @@ void task_count() {
 }
 
 void task_blink() {
-    volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
+    volatile unsigned short* screen = tasks[current_task].screen;
     while (true) {
         if ((ticks / 50) % 2 == 0) {
             screen[70] = 0x2f20;
@@ -1771,6 +1850,7 @@ int spawn_task(const char* name, void (*function)(), int cell_first, int cell_la
     tasks[slot].esp = (unsigned int)top;
     tasks[slot].cell_first = cell_first;
     tasks[slot].cell_last = cell_last;
+    tasks[slot].screen = text_buf;
 
     asm volatile ("cli");
     tasks[slot].used = true;
@@ -1788,7 +1868,7 @@ bool kill_task(const char* name) {
                 kfree(tasks[i].stack);
                 tasks[i].stack = 0;
             }
-            volatile unsigned short* screen = (volatile unsigned short*)0xb8000;
+            volatile unsigned short* screen = tasks[i].screen;
             for (int c = tasks[i].cell_first; c <= tasks[i].cell_last; c++) {
                 screen[c] = 0x0720;
             }
@@ -2325,11 +2405,13 @@ void fill_rect(Terminal& term, int row, int col, int height, int width, unsigned
 }
 
 void hide_cursor() {
+    gfx_text_caret_on = false;
     outb(0x3D4, 0x0A);
     outb(0x3D5, 0x20);
 }
 
 void show_cursor(Terminal& term) {
+    gfx_text_caret_on = true;
     outb(0x3D4, 0x0A);
     outb(0x3D5, 0x0E);
     outb(0x3D4, 0x0B);
@@ -3348,9 +3430,13 @@ void snake_play(Terminal& term) {
         snake_draw_cell(term, food_x, food_y, 0x04, 0x0c);
         snake_show_score(term, score);
 
-        asm volatile ("cli");
-        key_tail = key_head;
-        asm volatile ("sti");
+        if (co_current >= 0) {
+            co_flush_keys();
+        } else {
+            asm volatile ("cli");
+            key_tail = key_head;
+            asm volatile ("sti");
+        }
 
         unsigned int last_move = ticks;
 
@@ -3429,7 +3515,14 @@ void snake_play(Terminal& term) {
                     }
                 }
             }
-            asm volatile ("hlt");
+            if (co_current >= 0) {
+                co_idle();
+            } else {
+                if (gfx_text_active) {
+                    gfx_text_pump();
+                }
+                asm volatile ("hlt");
+            }
         }
 
         beep(130, 40);
@@ -3476,9 +3569,14 @@ int pointer_col = -1;
 unsigned char pointer_saved = 0;
 
 void pointer_update(Terminal& term) {
-    int col = mouse_x / 9;
-    int row = mouse_y / 16;
+    int col = text_col();
+    int row = text_row();
     if (row == pointer_row && col == pointer_col) {
+        return;
+    }
+    if (gfx_text_active) {
+        pointer_row = row;
+        pointer_col = col;
         return;
     }
     if (pointer_row >= 0) {
@@ -3663,8 +3761,8 @@ void run_files(Terminal& term) {
             if (c == 27) {
                 return;
             } else if (c == 5) {
-                int col = mouse_x / 9;
-                int index = mouse_y / 16 - 3;
+                int col = text_col();
+                int index = text_row() - 3;
                 if (col >= 2 && col < 42 && index >= 0 && index < count) {
                     if (index == selected) {
                         files_open(term, list[selected]);
@@ -3914,6 +4012,48 @@ int icon_at(int col, int row) {
     return -1;
 }
 
+// ---- glue for gfx_task.cpp: text apps running as windows (coroutines) ----
+extern "C" void kt_term_init(void* term, void* screen) {
+    Terminal* t = (Terminal*)term;
+    t->screen = (volatile unsigned short*)screen;
+    t->color = 0x0f;
+    t->clear();
+}
+
+// app index: 0 Notes, 1 Files, 2 Terminal, 3 Snake, 4 Settings
+extern "C" void kt_run_app(int app, void* term) {
+    Terminal& t = *(Terminal*)term;
+    if (app == 0) {
+        run_notes(t);
+    } else if (app == 1) {
+        run_files(t);
+    } else if (app == 2) {
+        run_shell(t);
+    } else if (app == 3) {
+        run_snake(t);
+    } else {
+        run_settings(t);
+    }
+}
+
+// the window is going away: stop background tasks (spawn) that still draw on its screen
+extern "C" void kt_cleanup(void* shadow) {
+    if (shadow == 0) {
+        return;
+    }
+    for (int i = 1; i < 4; i++) {
+        if (tasks[i].used && (void*)tasks[i].screen == shadow) {
+            asm volatile ("cli");
+            tasks[i].used = false;
+            asm volatile ("sti");
+            if (tasks[i].stack != 0) {
+                kfree(tasks[i].stack);
+                tasks[i].stack = 0;
+            }
+        }
+    }
+}
+
 void open_app(Terminal& term, int app) {
     clock_row = 0;
     beep(1400, 4);
@@ -3967,8 +4107,8 @@ void run_desktop(Terminal& term) {
                 redraw = true;
             } else if (c == 6) {
                 if (drag_win != -1) {
-                    int new_row = mouse_y / 16 - grab_row;
-                    int new_col = mouse_x / 9 - grab_col;
+                    int new_row = text_row() - grab_row;
+                    int new_col = text_col() - grab_col;
                     int max_row = 23 - wins[drag_win].h;
                     int max_col = 79 - wins[drag_win].w;
                     if (new_row < 1) {
@@ -3989,15 +4129,15 @@ void run_desktop(Terminal& term) {
                         redraw = true;
                     }
                 } else if (menu_open) {
-                    int item = menu_item_at(mouse_x / 9, mouse_y / 16);
+                    int item = menu_item_at(text_col(), text_row());
                     if (item != -1 && item != menu_sel) {
                         menu_sel = item;
                         redraw = true;
                     }
                 }
             } else if (c == 5) {
-                int col = mouse_x / 9;
-                int row = mouse_y / 16;
+                int col = text_col();
+                int row = text_row();
                 if (drag_win != -1) {
                     drag_win = -1;
                     beep(800, 2);
@@ -4189,6 +4329,9 @@ bool boot_wait(unsigned int hundredths) {
         if (key_head != key_tail) {
             return true;
         }
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
         asm volatile ("hlt");
     }
     return false;
@@ -4262,6 +4405,11 @@ void run_boot_animation(Terminal& term) {
 }
 
 extern "C" void kmain() {
+    inb(0x3DA);
+    outb(0x3C0, 0x30);
+    outb(0x3C0, inb(0x3C1) & 0xF7);
+    gfx_init();
+    text_setup();
     Terminal term;
     term.init();
     g_term = &term;
@@ -4271,6 +4419,13 @@ extern "C" void kmain() {
     init_files();
     init_tasks();
     init_interrupts();
-    run_boot_animation(term);
-    run_desktop(term);
+    if (gfx_ok) {
+        gfx_cursor_show(true);
+        gdlg_boot_splash();
+        gdlg_logon();
+        gfx_shell_main(term);
+    } else {
+        run_boot_animation(term);
+        run_desktop(term);
+    }
 }

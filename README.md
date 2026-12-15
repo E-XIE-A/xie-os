@@ -13,7 +13,11 @@ a file system on a virtual disk, and several apps.
 - File system: 16 files of up to 16 KB each, saved to an ATA data disk with PIO reads and writes
 - Programs: small separate programs loaded into memory at runtime through an API table
 - PC speaker sound through the PIT
-- Desktop with mouse pointer, hover, and click: Notes, Files, Calculator, Terminal, Snake, and Settings
+- Pixel-graphics desktop (800x600, 32-bit colour) in a Windows 2000 style: desktop icons, taskbar with a dino Start button, Start menu, quick launch, clock, boot splash, log on screen, and a Shut Down dialog. Drawing uses Bochs VBE (BGA) with a linear framebuffer, the 8x16 font read from VGA font memory, and a back buffer. If pixel mode is not available it falls back to the text-mode desktop
+- Window manager: draggable windows with gradient title bars, minimize and close buttons, and taskbar buttons
+- Windowed apps: Calculator, System Info, Paint, and Minesweeper
+- Text apps (Notes, Files, Terminal, Snake, Settings) run unchanged as real windows. Each one is a cooperative coroutine with its own stack and 80x25 screen buffer, so several can be open at once, and the title-bar X closes them cleanly
+- Smooth rendering: graphics code built with -O2, SSE framebuffer copies when the CPU has them, and dirty-rectangle repainting so dragging a window only redraws the area that changed
 - Text editor with arrow keys, Home, End, Delete, Page Up and Down, scrolling, and a status bar
 - Files app: create, rename, copy, and delete with keyboard or mouse
 - Settings: four color themes, custom OS name, sound, and pointer speed, saved to disk
@@ -39,11 +43,12 @@ capture the mouse, and press Ctrl+Alt+G to release it.
 | Address  | Use                              |
 |----------|----------------------------------|
 | 0x07C00  | Boot sector                      |
-| 0x10000  | Kernel (64 KB area)              |
-| 0x20000  | Loadable programs (2 KB each)    |
+| 0x10000  | Kernel (128 KB area)             |
+| 0x30000  | Loadable programs (2 KB each)    |
 | 0x400000 | Where a program runs             |
 | 0x500000 | Heap start, up to 0x2000000      |
-| 0xB8000  | VGA text screen                  |
+| 0xB8000  | VGA text screen (text fallback)  |
+| 0x2100000| Pixel back buffer (800x600x4)    |
 
 ## Data disk layout
 
@@ -55,23 +60,29 @@ capture the mouse, and press Ctrl+Alt+G to release it.
 
 ## Screenshots
 
-![Boot](screenshots/boot.png)
-![Desktop](screenshots/desktop-dino.png)
-![Start menu](screenshots/start-menu-dino.png)
-![Dino Start button](screenshots/dino-start-button.png)
-![Windows](screenshots/windows-dino.png)
-![Calculator](screenshots/calculator-window.png)
-![Files](screenshots/files.png)
-![Editor](screenshots/editor.png)
-![Settings](screenshots/settings-teal.png)
-![Terminal](screenshots/terminal.png)
-![Snake](screenshots/snake.png)
+![Log on](screenshots/win2k-logon.png)
+![Desktop](screenshots/win2k-desktop.png)
+![Start menu](screenshots/win2k-startmenu.png)
+![Windows](screenshots/win2k-windows.png)
+![Calculator](screenshots/win2k-calculator.png)
+![System Info](screenshots/win2k-sysinfo.png)
+![Terminal](screenshots/win2k-terminal.png)
+![Shut Down](screenshots/win2k-shutdown.png)
+![Several apps at once](screenshots/win2k-multi-apps.png)
+![Notes and Terminal](screenshots/win2k-notes-terminal.png)
 
 ## Project files
 
 - boot.asm: bootloader
 - kernel_entry.asm: interrupt stubs and kernel entry
-- kernel.cpp: the kernel and all apps
+- kernel.cpp: the kernel and the text-mode apps
+- gfx.cpp, gfx.h: pixel graphics library (BGA mode, font, primitives, cursor)
+- gfx_shell.cpp: desktop, taskbar, and Start menu
+- gfx_win.cpp, gapp_*.cpp: window manager and the Calculator, System Info, Paint, and Minesweeper apps
+- gfx_dlg.cpp: boot splash, log on, and shut down dialogs
+- gfx_text.cpp: draws a text app's screen into a pixel window
+- gfx_task.cpp, gapp_textwin.cpp: coroutines and window glue that let the text apps run side by side
+- gfx_assets1.cpp, gfx_assets2.cpp: icons and the dino logo
 - api.h, prog_entry.asm, hello.cpp, countdown.cpp, guess.cpp: loadable programs
 - build.sh: build script
 

@@ -17,7 +17,7 @@ call print_string
 
 mov word [dap_segment], 0x1000
 mov dword [dap_lba], 1
-mov cx, 5
+mov cx, 9
 
 next_chunk:
     push cx

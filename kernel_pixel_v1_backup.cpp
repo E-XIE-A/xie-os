@@ -1,0 +1,4357 @@
+#include "api.h"
+#include "gfx.h"
+#include "gfx_text.h"
+#include "gfx_shell.h"
+#include "gfx_dlg.h"
+
+// ---- text-mode emulation inside the pixel screen ----
+volatile unsigned short* text_buf = (volatile unsigned short*)0xb8000;
+bool gfx_text_active = false;
+int gfx_text_caret_row = 0;
+int gfx_text_caret_col = 0;
+bool gfx_text_caret_on = false;
+
+void text_setup() {
+    if (gfx_ok) {
+        text_buf = gfx_text_shadow;
+    }
+}
+
+inline unsigned char inb(unsigned short port) {
+    unsigned char value;
+    asm volatile ("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+inline void outb(unsigned short port, unsigned char value) {
+    asm volatile ("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+inline unsigned short inw(unsigned short port) {
+    unsigned short value;
+    asm volatile ("inw %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
+inline void outw(unsigned short port, unsigned short value) {
+    asm volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
+}
+
+void power_off() {
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+    while (true) {
+        asm volatile ("cli");
+        asm volatile ("hlt");
+    }
+}
+
+void reboot_now() {
+    asm volatile ("cli");
+    for (int i = 0; i < 100000; i++) {
+        if (!(inb(0x64) & 0x02)) {
+            break;
+        }
+    }
+    outb(0x64, 0xFE);
+    while (true) {
+        asm volatile ("hlt");
+    }
+}
+
+class Terminal {
+public:
+    volatile unsigned short* screen;
+    int row;
+    int col;
+    unsigned char color;
+
+    void init() {
+        screen = text_buf;
+        color = 0x0f;
+        clear();
+    }
+
+    void update_cursor() {
+        gfx_text_caret_row = row;
+        gfx_text_caret_col = col;
+        unsigned short position = row * 80 + col;
+        outb(0x3D4, 0x0F);
+        outb(0x3D5, position & 0xFF);
+        outb(0x3D4, 0x0E);
+        outb(0x3D5, (position >> 8) & 0xFF);
+    }
+
+    void clear() {
+        for (int i = 0; i < 80 * 25; i++) {
+            screen[i] = (color << 8) | ' ';
+        }
+        row = 0;
+        col = 0;
+        update_cursor();
+    }
+
+    void scroll() {
+        for (int i = 0; i < 80 * 24; i++) {
+            screen[i] = screen[i + 80];
+        }
+        for (int i = 80 * 24; i < 80 * 25; i++) {
+            screen[i] = (color << 8) | ' ';
+        }
+        row = 24;
+    }
+
+    void put_char(char c) {
+        if (c == '\n') {
+            col = 0;
+            row++;
+        } else if (c == '\b') {
+            if (col > 0) {
+                col--;
+                screen[row * 80 + col] = (color << 8) | ' ';
+            }
+        } else {
+            screen[row * 80 + col] = (color << 8) | (unsigned char)c;
+            col++;
+            if (col == 80) {
+                col = 0;
+                row++;
+            }
+        }
+        if (row == 25) {
+            scroll();
+        }
+        update_cursor();
+    }
+
+    void print(const char* text) {
+        for (int i = 0; text[i] != 0; i++) {
+            put_char(text[i]);
+        }
+    }
+};
+
+const char keymap[58] = {
+    0, 0, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b', '\t',
+    'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
+    'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
+};
+
+const char keymap_shift[58] = {
+    0, 0, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b', '\t',
+    'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
+    'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|',
+    'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' '
+};
+
+bool shift_held = false;
+bool extended = false;
+
+struct IDTEntry {
+    unsigned short offset_low;
+    unsigned short selector;
+    unsigned char zero;
+    unsigned char type_attr;
+    unsigned short offset_high;
+} __attribute__((packed));
+
+struct IDTPointer {
+    unsigned short limit;
+    unsigned int base;
+} __attribute__((packed));
+
+IDTEntry idt[256];
+IDTPointer idt_pointer;
+
+volatile unsigned char key_buffer[64];
+volatile int key_head = 0;
+volatile int key_tail = 0;
+
+extern "C" void keyboard_stub();
+
+extern "C" void keyboard_handler() {
+    unsigned char status = inb(0x64);
+    if ((status & 0x01) && !(status & 0x20)) {
+        unsigned char scancode = inb(0x60);
+        int next = (key_head + 1) % 64;
+        if (next != key_tail) {
+            key_buffer[key_head] = scancode;
+            key_head = next;
+        }
+    }
+    outb(0x20, 0x20);
+}
+
+volatile unsigned int mouse_packets = 0;
+volatile int mouse_x = 360;
+volatile int mouse_y = 200;
+int text_col() {
+    if (gfx_text_active) {
+        int v = mouse_x - gfx_text_x;
+        return v < 0 ? -1 : v / 8;
+    }
+    return mouse_x / 9;
+}
+
+int text_row() {
+    if (gfx_text_active) {
+        int v = mouse_y - gfx_text_y;
+        return v < 0 ? -1 : v / 16;
+    }
+    return mouse_y / 16;
+}
+
+volatile int mouse_max_x = 719;
+volatile int mouse_max_y = 399;
+volatile int mouse_gain_num = 1;
+volatile int mouse_gain_den = 1;
+volatile int mouse_frac_x = 0;
+volatile int mouse_frac_y = 0;
+volatile bool mouse_prev_left = false;
+volatile bool mouse_moved = false;
+volatile bool mouse_clicked = false;
+volatile bool mouse_released = false;
+volatile bool mouse_listening = false;
+volatile int mouse_cycle = 0;
+unsigned char mouse_bytes[3];
+bool mouse_present = false;
+
+extern "C" void mouse_stub();
+
+extern "C" void mouse_handler() {
+    unsigned char status = inb(0x64);
+    if ((status & 0x01) && (status & 0x20)) {
+        unsigned char data = inb(0x60);
+        if (mouse_cycle == 0 && !(data & 0x08)) {
+            mouse_cycle = 0;
+        } else {
+            mouse_bytes[mouse_cycle] = data;
+            mouse_cycle = mouse_cycle + 1;
+            if (mouse_cycle == 3) {
+                mouse_cycle = 0;
+                unsigned char flags = mouse_bytes[0];
+                mouse_packets = mouse_packets + 1;
+                if (!(flags & 0xC0)) {
+                    int dx = mouse_bytes[1];
+                    int dy = mouse_bytes[2];
+                    if (flags & 0x10) {
+                        dx = dx - 256;
+                    }
+                    if (flags & 0x20) {
+                        dy = dy - 256;
+                    }
+                    int frac_x = mouse_frac_x + dx * mouse_gain_num;
+                    int frac_y = mouse_frac_y - dy * mouse_gain_num;
+                    int step_x = frac_x / mouse_gain_den;
+                    int step_y = frac_y / mouse_gain_den;
+                    mouse_frac_x = frac_x - step_x * mouse_gain_den;
+                    mouse_frac_y = frac_y - step_y * mouse_gain_den;
+                    int new_x = mouse_x + step_x;
+                    int new_y = mouse_y + step_y;
+                    if (new_x < 0) {
+                        new_x = 0;
+                    }
+                    if (new_x > mouse_max_x) {
+                        new_x = mouse_max_x;
+                    }
+                    if (new_y < 0) {
+                        new_y = 0;
+                    }
+                    if (new_y > mouse_max_y) {
+                        new_y = mouse_max_y;
+                    }
+                    if (new_x != mouse_x || new_y != mouse_y) {
+                        mouse_x = new_x;
+                        mouse_y = new_y;
+                        mouse_moved = true;
+                    }
+                    bool left = (flags & 0x01) != 0;
+                    if (left && !mouse_prev_left) {
+                        mouse_clicked = true;
+                    }
+                    if (!left && mouse_prev_left) {
+                        mouse_released = true;
+                    }
+                    mouse_prev_left = left;
+                }
+            }
+        }
+    }
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+}
+
+bool kbc_wait_write() {
+    for (int i = 0; i < 100000; i++) {
+        if (!(inb(0x64) & 0x02)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool kbc_wait_read() {
+    for (int i = 0; i < 100000; i++) {
+        if (inb(0x64) & 0x01) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mouse_send(unsigned char value) {
+    if (!kbc_wait_write()) {
+        return false;
+    }
+    outb(0x64, 0xD4);
+    if (!kbc_wait_write()) {
+        return false;
+    }
+    outb(0x60, value);
+    if (!kbc_wait_read()) {
+        return false;
+    }
+    return inb(0x60) == 0xFA;
+}
+
+void mouse_init() {
+    while (inb(0x64) & 1) {
+        inb(0x60);
+    }
+    if (!kbc_wait_write()) {
+        return;
+    }
+    outb(0x64, 0xA8);
+    if (!kbc_wait_write()) {
+        return;
+    }
+    outb(0x64, 0x20);
+    if (!kbc_wait_read()) {
+        return;
+    }
+    unsigned char config = inb(0x60);
+    config = config | 0x02;
+    config = config & 0xDF;
+    if (!kbc_wait_write()) {
+        return;
+    }
+    outb(0x64, 0x60);
+    if (!kbc_wait_write()) {
+        return;
+    }
+    outb(0x60, config);
+    if (!mouse_send(0xF6)) {
+        return;
+    }
+    if (!mouse_send(0xF4)) {
+        return;
+    }
+    mouse_present = true;
+}
+
+volatile unsigned int ticks = 0;
+
+bool sound_enabled = true;
+volatile unsigned int speaker_off_at = 0;
+
+void speaker_tone(unsigned int frequency) {
+    if (frequency < 20) {
+        return;
+    }
+    unsigned int divisor = 1193182 / frequency;
+    outb(0x43, 0xB6);
+    outb(0x42, divisor & 0xFF);
+    outb(0x42, (divisor >> 8) & 0xFF);
+    outb(0x61, inb(0x61) | 3);
+}
+
+void speaker_off() {
+    outb(0x61, inb(0x61) & 0xFC);
+}
+
+void beep(unsigned int frequency, unsigned int hundredths) {
+    if (!sound_enabled) {
+        return;
+    }
+    speaker_off_at = ticks + hundredths;
+    speaker_tone(frequency);
+}
+
+void wait_ticks(unsigned int hundredths) {
+    unsigned int start = ticks;
+    while (ticks - start < hundredths) {
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
+        asm volatile ("hlt");
+    }
+}
+
+const unsigned int scale_notes[8] = {262, 294, 330, 349, 392, 440, 494, 523};
+
+struct Task {
+    unsigned int esp;
+    bool used;
+    unsigned int* stack;
+    char name[16];
+    int cell_first;
+    int cell_last;
+};
+
+Task tasks[4];
+int current_task = 0;
+
+unsigned int schedule(unsigned int esp) {
+    tasks[current_task].esp = esp;
+    int next = current_task;
+    for (int i = 0; i < 4; i++) {
+        next = (next + 1) % 4;
+        if (tasks[next].used) {
+            break;
+        }
+    }
+    current_task = next;
+    return tasks[next].esp;
+}
+
+extern "C" void timer_stub();
+
+int theme = 0;
+int pointer_speed = 1;
+char os_name[16] = "XIE";
+const int NUM_THEMES = 6;
+const char* theme_names[NUM_THEMES] = {"Teal", "Green", "Amber", "Midnight", "Crimson", "Violet"};
+const unsigned char theme_desk[NUM_THEMES]  = {0x37, 0x27, 0x67, 0x07, 0x47, 0x57};
+const unsigned char theme_title[NUM_THEMES] = {0x1f, 0x2f, 0x6f, 0x5f, 0x4f, 0x5f};
+const unsigned char theme_bar[NUM_THEMES]   = {0x70, 0x70, 0x70, 0x70, 0x70, 0x70};
+const unsigned char theme_icon[NUM_THEMES]  = {0x70, 0x70, 0x70, 0x70, 0x70, 0x70};
+const unsigned char theme_sel[NUM_THEMES]   = {0x2f, 0x1f, 0x4f, 0x3f, 0x1f, 0x2f};
+
+int clock_row = 0;
+
+void draw_clock() {
+    volatile unsigned short* screen = text_buf;
+    unsigned int seconds = ticks / 100;
+    unsigned int minutes = (seconds / 60) % 100;
+    seconds = seconds % 60;
+    unsigned short clock_color = (clock_row == 24 ? 0x70 : theme_title[theme]) << 8;
+    int base = clock_row * 80 + 75;
+
+    screen[base + 0] = clock_color | ('0' + minutes / 10);
+    screen[base + 1] = clock_color | ('0' + minutes % 10);
+    screen[base + 2] = clock_color | ':';
+    screen[base + 3] = clock_color | ('0' + seconds / 10);
+    screen[base + 4] = clock_color | ('0' + seconds % 10);
+}
+
+extern "C" unsigned int timer_handler(unsigned int esp) {
+    ticks++;
+    if (ticks % 100 == 0) {
+        draw_clock();
+    }
+    if (speaker_off_at != 0 && ticks >= speaker_off_at) {
+        speaker_off();
+        speaker_off_at = 0;
+    }
+    outb(0x20, 0x20);
+    return schedule(esp);
+}
+
+void set_idt_entry(int number, unsigned int handler) {
+    idt[number].offset_low = handler & 0xFFFF;
+    idt[number].selector = 0x08;
+    idt[number].zero = 0;
+    idt[number].type_attr = 0x8E;
+    idt[number].offset_high = (handler >> 16) & 0xFFFF;
+}
+
+void remap_pic() {
+    outb(0x20, 0x11);
+    outb(0xA0, 0x11);
+    outb(0x21, 0x20);
+    outb(0xA1, 0x28);
+    outb(0x21, 0x04);
+    outb(0xA1, 0x02);
+    outb(0x21, 0x01);
+    outb(0xA1, 0x01);
+    outb(0x21, 0xF8);
+    outb(0xA1, 0xEF);
+}
+
+void init_timer() {
+    unsigned int divisor = 1193182 / 100;
+    outb(0x43, 0x36);
+    outb(0x40, divisor & 0xFF);
+    outb(0x40, (divisor >> 8) & 0xFF);
+}
+
+void init_interrupts() {
+    set_idt_entry(0x21, (unsigned int)keyboard_stub);
+    set_idt_entry(0x20, (unsigned int)timer_stub);
+    set_idt_entry(0x2C, (unsigned int)mouse_stub);
+    init_timer();
+    idt_pointer.limit = sizeof(idt) - 1;
+    idt_pointer.base = (unsigned int)idt;
+    remap_pic();
+    mouse_init();
+    while (inb(0x64) & 1) {
+        inb(0x60);
+    }
+    asm volatile ("lidt %0" : : "m"(idt_pointer));
+    asm volatile ("sti");
+}
+
+volatile bool wake_on_second = false;
+volatile unsigned int wake_last = 0;
+
+char read_key() {
+    while (true) {
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
+        asm volatile ("cli");
+        if (key_head == key_tail) {
+            if (mouse_listening) {
+                if (mouse_clicked) {
+                    mouse_clicked = false;
+                    asm volatile ("sti");
+                    return 5;
+                }
+                if (mouse_released) {
+                    mouse_released = false;
+                    asm volatile ("sti");
+                    return 20;
+                }
+                if (mouse_moved) {
+                    mouse_moved = false;
+                    asm volatile ("sti");
+                    return 6;
+                }
+            }
+            if (wake_on_second && ticks / 100 != wake_last) {
+                wake_last = ticks / 100;
+                asm volatile ("sti");
+                return 7;
+            }
+            asm volatile ("sti; hlt");
+            continue;
+        }
+        unsigned char scancode = key_buffer[key_tail];
+        key_tail = (key_tail + 1) % 64;
+        asm volatile ("sti");
+
+        if (scancode == 0xE0) {
+            extended = true;
+        } else if (extended) {
+            extended = false;
+            if (scancode == 0x48) {
+                return 1;
+            }
+            if (scancode == 0x50) {
+                return 2;
+            }
+            if (scancode == 0x4B) {
+                return 3;
+            }
+            if (scancode == 0x4D) {
+                return 4;
+            }
+            if (scancode == 0x47) {
+                return 14;
+            }
+            if (scancode == 0x4F) {
+                return 15;
+            }
+            if (scancode == 0x53) {
+                return 16;
+            }
+            if (scancode == 0x49) {
+                return 17;
+            }
+            if (scancode == 0x51) {
+                return 18;
+            }
+        } else if (scancode == 0x2A || scancode == 0x36) {
+            shift_held = true;
+        } else if (scancode == 0xAA || scancode == 0xB6) {
+            shift_held = false;
+        } else if (scancode == 0x01) {
+            return 27;
+        } else if (scancode < 58) {
+            char c = shift_held ? keymap_shift[scancode] : keymap[scancode];
+            if (c != 0) {
+                return c;
+            }
+        }
+    }
+}
+
+char poll_key() {
+    asm volatile ("cli");
+    if (key_head == key_tail) {
+        asm volatile ("sti");
+        return 0;
+    }
+    unsigned char scancode = key_buffer[key_tail];
+    key_tail = (key_tail + 1) % 64;
+    asm volatile ("sti");
+
+    if (scancode == 0xE0) {
+        extended = true;
+        return 0;
+    }
+    if (extended) {
+        extended = false;
+        if (scancode == 0x48) {
+            return 1;
+        }
+        if (scancode == 0x50) {
+            return 2;
+        }
+        if (scancode == 0x4B) {
+            return 3;
+        }
+        if (scancode == 0x4D) {
+            return 4;
+        }
+        if (scancode == 0x47) {
+            return 14;
+        }
+        if (scancode == 0x4F) {
+            return 15;
+        }
+        if (scancode == 0x53) {
+            return 16;
+        }
+        if (scancode == 0x49) {
+            return 17;
+        }
+        if (scancode == 0x51) {
+            return 18;
+        }
+        return 0;
+    }
+    if (scancode == 0x2A || scancode == 0x36) {
+        shift_held = true;
+        return 0;
+    }
+    if (scancode == 0xAA || scancode == 0xB6) {
+        shift_held = false;
+        return 0;
+    }
+    if (scancode == 0x01) {
+        return 27;
+    }
+    if (scancode < 58) {
+        return shift_held ? keymap_shift[scancode] : keymap[scancode];
+    }
+    return 0;
+}
+
+bool str_equal(const char* a, const char* b) {
+    int i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+bool starts_with(const char* text, const char* prefix) {
+    int i = 0;
+    while (prefix[i] != 0) {
+        if (text[i] != prefix[i]) {
+            return false;
+        }
+        i++;
+    }
+    return true;
+}
+
+void print_number(Terminal& term, unsigned int number) {
+    if (number == 0) {
+        term.put_char('0');
+        return;
+    }
+    char digits[10];
+    int count = 0;
+    while (number > 0) {
+        digits[count] = '0' + (number % 10);
+        count++;
+        number = number / 10;
+    }
+    while (count > 0) {
+        count--;
+        term.put_char(digits[count]);
+    }
+}
+
+struct Block {
+    unsigned int size;
+    unsigned int free;
+    Block* next;
+    unsigned int magic;
+};
+
+unsigned int heap_start = 0x500000;
+unsigned int heap_end = 0x2000000;
+Block* heap_first = 0;
+void* slots[8];
+
+void init_heap() {
+    heap_first = (Block*)heap_start;
+    heap_first->size = heap_end - heap_start - sizeof(Block);
+    heap_first->free = 1;
+    heap_first->next = 0;
+    heap_first->magic = 0xB10CB10C;
+    for (int i = 0; i < 8; i++) {
+        slots[i] = 0;
+    }
+}
+
+void* kmalloc(unsigned int size) {
+    size = (size + 7) & ~7u;
+    Block* current = heap_first;
+    while (current != 0) {
+        if (current->free && current->size >= size) {
+            if (current->size >= size + sizeof(Block) + 8) {
+                Block* rest = (Block*)((unsigned int)current + sizeof(Block) + size);
+                rest->size = current->size - size - sizeof(Block);
+                rest->free = 1;
+                rest->next = current->next;
+                rest->magic = 0xB10CB10C;
+                current->size = size;
+                current->next = rest;
+            }
+            current->free = 0;
+            return (void*)((unsigned int)current + sizeof(Block));
+        }
+        current = current->next;
+    }
+    return 0;
+}
+
+void kfree(void* pointer) {
+    if (pointer == 0) {
+        return;
+    }
+    Block* block = (Block*)((unsigned int)pointer - sizeof(Block));
+    if (block->magic != 0xB10CB10C) {
+        return;
+    }
+    block->free = 1;
+
+    Block* current = heap_first;
+    while (current != 0) {
+        if (current->free && current->next != 0 && current->next->free) {
+            current->size = current->size + sizeof(Block) + current->next->size;
+            current->next = current->next->next;
+        } else {
+            current = current->next;
+        }
+    }
+}
+
+char history[8][80];
+int history_count = 0;
+int history_pos = 0;
+
+void copy_text(char* destination, const char* source) {
+    int i = 0;
+    while (source[i] != 0 && i < 79) {
+        destination[i] = source[i];
+        i++;
+    }
+    destination[i] = 0;
+}
+
+void save_history(const char* command) {
+    if (command[0] == 0) {
+        return;
+    }
+    if (history_count > 0 && str_equal(history[history_count - 1], command)) {
+        return;
+    }
+    if (history_count == 8) {
+        for (int i = 1; i < 8; i++) {
+            copy_text(history[i - 1], history[i]);
+        }
+        history_count = 7;
+    }
+    copy_text(history[history_count], command);
+    history_count++;
+}
+
+void replace_line(Terminal& term, char* buffer, int& length, const char* text) {
+    while (length > 0) {
+        term.put_char('\b');
+        length--;
+    }
+    int i = 0;
+    while (text[i] != 0 && i < 78) {
+        buffer[i] = text[i];
+        term.put_char(text[i]);
+        i++;
+    }
+    length = i;
+}
+
+bool parse_int(const char* text, int& position, int& result) {
+    while (text[position] == ' ') {
+        position++;
+    }
+    bool negative = false;
+    if (text[position] == '-') {
+        negative = true;
+        position++;
+    }
+    if (text[position] < '0' || text[position] > '9') {
+        return false;
+    }
+    int value = 0;
+    while (text[position] >= '0' && text[position] <= '9') {
+        value = value * 10 + (text[position] - '0');
+        position++;
+    }
+    result = negative ? -value : value;
+    return true;
+}
+
+void print_signed(Terminal& term, int number) {
+    if (number < 0) {
+        term.put_char('-');
+        print_number(term, (unsigned int)(-number));
+    } else {
+        print_number(term, (unsigned int)number);
+    }
+}
+
+void run_calc(Terminal& term, const char* text) {
+    int position = 0;
+    int a = 0;
+    int b = 0;
+
+    if (!parse_int(text, position, a)) {
+        term.print("Usage: calc 5 + 3   (operators: + - * /)\n");
+        return;
+    }
+
+    while (text[position] == ' ') {
+        position++;
+    }
+    char op = text[position];
+    if (op != '+' && op != '-' && op != '*' && op != '/') {
+        term.print("Usage: calc 5 + 3   (operators: + - * /)\n");
+        return;
+    }
+    position++;
+
+    if (!parse_int(text, position, b)) {
+        term.print("Usage: calc 5 + 3   (operators: + - * /)\n");
+        return;
+    }
+
+    int result = 0;
+    if (op == '+') {
+        result = a + b;
+    } else if (op == '-') {
+        result = a - b;
+    } else if (op == '*') {
+        result = a * b;
+    } else {
+        if (b == 0) {
+            term.print("Cannot divide by zero.\n");
+            return;
+        }
+        result = a / b;
+    }
+
+    term.print("= ");
+    print_signed(term, result);
+    term.print("\n");
+}
+
+struct File {
+    char name[16];
+    char* data;
+    unsigned int size;
+    bool used;
+};
+
+File files[16];
+
+void init_files() {
+    for (int i = 0; i < 16; i++) {
+        files[i].used = false;
+        files[i].data = 0;
+        files[i].size = 0;
+        files[i].name[0] = 0;
+    }
+}
+
+int find_file(const char* name) {
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used && str_equal(files[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int create_file(const char* name) {
+    for (int i = 0; i < 16; i++) {
+        if (!files[i].used) {
+            files[i].used = true;
+            files[i].data = 0;
+            files[i].size = 0;
+            int j = 0;
+            while (name[j] != 0 && j < 15) {
+                files[i].name[j] = name[j];
+                j++;
+            }
+            files[i].name[j] = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool valid_name(const char* name) {
+    int length = 0;
+    while (name[length] != 0) {
+        if (name[length] == ' ') {
+            return false;
+        }
+        length++;
+        if (length > 15) {
+            return false;
+        }
+    }
+    return length > 0;
+}
+
+unsigned int text_length(const char* text) {
+    unsigned int length = 0;
+    while (text[length] != 0) {
+        length++;
+    }
+    return length;
+}
+
+const unsigned int FILE_MAX = 16383;
+const unsigned int SECTORS_PER_FILE = 32;
+const unsigned int SETTINGS_SECTOR = 1;
+const unsigned int FILES_START = 2;
+const unsigned int DISK_MAGIC = 0x32534658;
+
+struct DiskEntry {
+    char name[16];
+    unsigned int size;
+    unsigned int used;
+};
+
+struct DiskHeader {
+    unsigned int magic;
+    DiskEntry entries[16];
+};
+
+bool disk_present = false;
+unsigned int sector_words[128];
+
+bool ata_wait_ready() {
+    for (int i = 0; i < 100000; i++) {
+        unsigned char status = inb(0x1F7);
+        if (status == 0xFF) {
+            return false;
+        }
+        if (!(status & 0x80)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ata_wait_data() {
+    for (int i = 0; i < 100000; i++) {
+        unsigned char status = inb(0x1F7);
+        if (status & 0x01) {
+            return false;
+        }
+        if (status & 0x20) {
+            return false;
+        }
+        if (!(status & 0x80) && (status & 0x08)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ata_setup(unsigned int lba) {
+    if (!ata_wait_ready()) {
+        return false;
+    }
+    outb(0x1F6, 0xF0 | ((lba >> 24) & 0x0F));
+    for (int i = 0; i < 4; i++) {
+        inb(0x3F6);
+    }
+    if (!ata_wait_ready()) {
+        return false;
+    }
+    outb(0x1F2, 1);
+    outb(0x1F3, lba & 0xFF);
+    outb(0x1F4, (lba >> 8) & 0xFF);
+    outb(0x1F5, (lba >> 16) & 0xFF);
+    return true;
+}
+
+bool disk_read_sector(unsigned int lba, unsigned short* buffer) {
+    if (!ata_setup(lba)) {
+        return false;
+    }
+    outb(0x1F7, 0x20);
+    if (!ata_wait_data()) {
+        return false;
+    }
+    for (int i = 0; i < 256; i++) {
+        buffer[i] = inw(0x1F0);
+    }
+    return true;
+}
+
+bool disk_write_sector(unsigned int lba, unsigned short* buffer) {
+    if (!ata_setup(lba)) {
+        return false;
+    }
+    outb(0x1F7, 0x30);
+    if (!ata_wait_data()) {
+        return false;
+    }
+    for (int i = 0; i < 256; i++) {
+        outw(0x1F0, buffer[i]);
+    }
+    outb(0x1F7, 0xE7);
+    return ata_wait_ready();
+}
+
+void disk_init() {
+    outb(0x1F6, 0xF0);
+    for (int i = 0; i < 4; i++) {
+        inb(0x3F6);
+    }
+    unsigned char status = inb(0x1F7);
+    disk_present = (status != 0 && status != 0xFF);
+}
+
+int disk_save(Terminal& term) {
+    if (!disk_present) {
+        term.print("No data disk found. Start QEMU with the second drive.\n");
+        return -1;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used && files[i].size > FILE_MAX) {
+            term.print("File too big to save (max 16383 bytes): ");
+            term.print(files[i].name);
+            term.print("\n");
+            return -1;
+        }
+    }
+
+    unsigned char* raw = (unsigned char*)sector_words;
+    for (int i = 0; i < 512; i++) {
+        raw[i] = 0;
+    }
+    DiskHeader* header = (DiskHeader*)sector_words;
+    header->magic = DISK_MAGIC;
+    int count = 0;
+    for (int i = 0; i < 16; i++) {
+        header->entries[i].used = files[i].used ? 1 : 0;
+        header->entries[i].size = files[i].size;
+        for (int j = 0; j < 16; j++) {
+            header->entries[i].name[j] = files[i].name[j];
+        }
+        if (files[i].used) {
+            count++;
+        }
+    }
+    if (!disk_write_sector(0, (unsigned short*)sector_words)) {
+        term.print("Disk write failed.\n");
+        return -1;
+    }
+
+    for (int i = 0; i < 16; i++) {
+        if (!files[i].used || files[i].size == 0) {
+            continue;
+        }
+        unsigned int sectors = (files[i].size + 511) / 512;
+        for (unsigned int s = 0; s < sectors; s++) {
+            for (unsigned int k = 0; k < 512; k++) {
+                unsigned int index = s * 512 + k;
+                if (index < files[i].size) {
+                    raw[k] = files[i].data[index];
+                } else {
+                    raw[k] = 0;
+                }
+            }
+            if (!disk_write_sector(FILES_START + i * SECTORS_PER_FILE + s, (unsigned short*)sector_words)) {
+                term.print("Disk write failed.\n");
+                return -1;
+            }
+        }
+    }
+    return count;
+}
+
+int disk_load() {
+    if (!disk_present) {
+        return -1;
+    }
+    if (!disk_read_sector(0, (unsigned short*)sector_words)) {
+        return -1;
+    }
+    DiskHeader* header = (DiskHeader*)sector_words;
+    if (header->magic != DISK_MAGIC) {
+        return 0;
+    }
+
+    unsigned int sizes[16];
+    unsigned int used[16];
+    char names[16][16];
+    for (int i = 0; i < 16; i++) {
+        sizes[i] = header->entries[i].size;
+        used[i] = header->entries[i].used;
+        for (int j = 0; j < 16; j++) {
+            names[i][j] = header->entries[i].name[j];
+        }
+        names[i][15] = 0;
+    }
+
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used && files[i].data != 0) {
+            kfree(files[i].data);
+        }
+        files[i].used = false;
+        files[i].data = 0;
+        files[i].size = 0;
+        files[i].name[0] = 0;
+    }
+
+    unsigned char* raw = (unsigned char*)sector_words;
+    int loaded = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!used[i] || sizes[i] > FILE_MAX) {
+            continue;
+        }
+        files[i].used = true;
+        for (int j = 0; j < 16; j++) {
+            files[i].name[j] = names[i][j];
+        }
+        files[i].size = sizes[i];
+        files[i].data = 0;
+
+        if (sizes[i] > 0) {
+            char* data = (char*)kmalloc(sizes[i] + 1);
+            if (data == 0) {
+                files[i].used = false;
+                files[i].size = 0;
+                return -1;
+            }
+            unsigned int sectors = (sizes[i] + 511) / 512;
+            for (unsigned int s = 0; s < sectors; s++) {
+                if (!disk_read_sector(FILES_START + i * SECTORS_PER_FILE + s, (unsigned short*)sector_words)) {
+                    kfree(data);
+                    files[i].used = false;
+                    files[i].size = 0;
+                    return -1;
+                }
+                for (unsigned int k = 0; k < 512; k++) {
+                    unsigned int index = s * 512 + k;
+                    if (index < sizes[i]) {
+                        data[index] = raw[k];
+                    }
+                }
+            }
+            data[sizes[i]] = 0;
+            files[i].data = data;
+        }
+        loaded++;
+    }
+    return loaded;
+}
+
+const unsigned int SETTINGS_MAGIC = 0x31544553;
+const int pointer_num[3] = {1, 1, 2};
+const int pointer_den[3] = {2, 1, 1};
+const char* speed_label[3] = {"Slow", "Normal", "Fast"};
+
+struct SettingsRecord {
+    unsigned int magic;
+    unsigned int theme;
+    unsigned int sound;
+    unsigned int speed;
+    char name[16];
+};
+
+void apply_pointer_speed() {
+    asm volatile ("cli");
+    mouse_gain_num = pointer_num[pointer_speed];
+    mouse_gain_den = pointer_den[pointer_speed];
+    mouse_frac_x = 0;
+    mouse_frac_y = 0;
+    asm volatile ("sti");
+}
+
+bool settings_save() {
+    if (!disk_present) {
+        return false;
+    }
+    unsigned char* raw = (unsigned char*)sector_words;
+    for (int i = 0; i < 512; i++) {
+        raw[i] = 0;
+    }
+    SettingsRecord* rec = (SettingsRecord*)sector_words;
+    rec->magic = SETTINGS_MAGIC;
+    rec->theme = theme;
+    rec->sound = sound_enabled ? 1 : 0;
+    rec->speed = pointer_speed;
+    for (int j = 0; j < 16; j++) {
+        rec->name[j] = os_name[j];
+    }
+    return disk_write_sector(SETTINGS_SECTOR, (unsigned short*)sector_words);
+}
+
+bool settings_load() {
+    if (!disk_present) {
+        return false;
+    }
+    if (!disk_read_sector(SETTINGS_SECTOR, (unsigned short*)sector_words)) {
+        return false;
+    }
+    SettingsRecord* rec = (SettingsRecord*)sector_words;
+    if (rec->magic != SETTINGS_MAGIC) {
+        return false;
+    }
+    if (rec->theme < (unsigned int)NUM_THEMES) {
+        theme = rec->theme;
+    }
+    sound_enabled = (rec->sound != 0);
+    if (rec->speed < 3) {
+        pointer_speed = rec->speed;
+    }
+    if (rec->name[0] != 0) {
+        for (int j = 0; j < 15; j++) {
+            os_name[j] = rec->name[j];
+        }
+        os_name[15] = 0;
+    }
+    apply_pointer_speed();
+    return true;
+}
+
+void settings_adjust(int item, int dir) {
+    if (item == 0) {
+        theme = (theme + dir + NUM_THEMES) % NUM_THEMES;
+    } else if (item == 2) {
+        sound_enabled = !sound_enabled;
+        if (!sound_enabled) {
+            speaker_off();
+        }
+    } else if (item == 3) {
+        pointer_speed = (pointer_speed + dir + 3) % 3;
+        apply_pointer_speed();
+    }
+    if (disk_present) {
+        settings_save();
+    }
+    beep(900, 2);
+}
+
+void run_write(Terminal& term, const char* args) {
+    char name[16];
+    int i = 0;
+    while (args[i] != 0 && args[i] != ' ' && i < 15) {
+        name[i] = args[i];
+        i++;
+    }
+    name[i] = 0;
+
+    if (i == 0 || args[i] != ' ' || args[i + 1] == 0) {
+        term.print("Usage: write notes hello there   (name up to 15 characters)\n");
+        return;
+    }
+
+    const char* text = args + i + 1;
+    int slot = find_file(name);
+    if (slot == -1) {
+        slot = create_file(name);
+        if (slot == -1) {
+            term.print("No free file slots (max 16).\n");
+            return;
+        }
+    }
+
+    unsigned int length = text_length(text);
+    char* data = (char*)kmalloc(length + 1);
+    if (data == 0) {
+        term.print("Out of memory!\n");
+        return;
+    }
+    for (unsigned int k = 0; k <= length; k++) {
+        data[k] = text[k];
+    }
+    if (files[slot].data != 0) {
+        kfree(files[slot].data);
+    }
+    files[slot].data = data;
+    files[slot].size = length;
+
+    term.print("Wrote ");
+    print_number(term, length);
+    term.print(" bytes to ");
+    term.print(name);
+    term.print("\n");
+}
+
+void run_append(Terminal& term, const char* args) {
+    char name[16];
+    int i = 0;
+    while (args[i] != 0 && args[i] != ' ' && i < 15) {
+        name[i] = args[i];
+        i++;
+    }
+    name[i] = 0;
+
+    if (i == 0 || args[i] != ' ' || args[i + 1] == 0) {
+        term.print("Usage: append notes more text\n");
+        return;
+    }
+
+    int slot = find_file(name);
+    if (slot == -1) {
+        term.print("No such file. Create it first with touch.\n");
+        return;
+    }
+
+    const char* text = args + i + 1;
+    unsigned int add_length = text_length(text);
+    unsigned int old_length = files[slot].size;
+
+    if (old_length + add_length > FILE_MAX) {
+        term.print("That would make the file too big (max 16383 bytes).\n");
+        return;
+    }
+
+    char* data = (char*)kmalloc(old_length + add_length + 1);
+    if (data == 0) {
+        term.print("Out of memory!\n");
+        return;
+    }
+
+    for (unsigned int k = 0; k < old_length; k++) {
+        data[k] = files[slot].data[k];
+    }
+    for (unsigned int k = 0; k <= add_length; k++) {
+        data[old_length + k] = text[k];
+    }
+
+    if (files[slot].data != 0) {
+        kfree(files[slot].data);
+    }
+    files[slot].data = data;
+    files[slot].size = old_length + add_length;
+
+    term.print("Appended ");
+    print_number(term, add_length);
+    term.print(" bytes to ");
+    term.print(name);
+    term.print(" (total ");
+    print_number(term, files[slot].size);
+    term.print(")\n");
+}
+
+const unsigned int EDIT_MAX = FILE_MAX;
+char* edit_buffer = 0;
+
+void ed_put(Terminal& term, int row, int col, unsigned char ch, unsigned char color) {
+    term.screen[row * 80 + col] = (color << 8) | ch;
+}
+
+void ed_text(Terminal& term, int row, int col, const char* text, unsigned char color) {
+    for (int i = 0; text[i] != 0 && col + i < 80; i++) {
+        ed_put(term, row, col + i, (unsigned char)text[i], color);
+    }
+}
+
+void ed_fill(Terminal& term, int row, int height, unsigned char color) {
+    for (int r = 0; r < height; r++) {
+        for (int c = 0; c < 80; c++) {
+            ed_put(term, row + r, c, ' ', color);
+        }
+    }
+}
+
+int ed_number(Terminal& term, int row, int col, unsigned int number, unsigned char color) {
+    char digits[10];
+    int count = 0;
+    if (number == 0) {
+        digits[0] = '0';
+        count = 1;
+    }
+    while (number > 0) {
+        digits[count] = '0' + (number % 10);
+        count++;
+        number = number / 10;
+    }
+    for (int i = count - 1; i >= 0; i--) {
+        ed_put(term, row, col, digits[i], color);
+        col++;
+    }
+    return col;
+}
+
+void editor_position(const char* text, unsigned int upto, int& row, int& col) {
+    row = 0;
+    col = 0;
+    for (unsigned int i = 0; i < upto; i++) {
+        if (text[i] == '\n') {
+            row++;
+            col = 0;
+        } else {
+            col++;
+            if (col == 80) {
+                col = 0;
+                row++;
+            }
+        }
+    }
+}
+
+int editor_index_at(const char* text, unsigned int length, int target_row, int target_col) {
+    int row = 0;
+    int col = 0;
+    int best = -1;
+    for (unsigned int i = 0; i <= length; i++) {
+        if (row == target_row && col <= target_col) {
+            best = i;
+        }
+        if (i == length || row > target_row) {
+            break;
+        }
+        if (text[i] == '\n') {
+            row++;
+            col = 0;
+        } else {
+            col++;
+            if (col == 80) {
+                col = 0;
+                row++;
+            }
+        }
+    }
+    return best;
+}
+
+void editor_draw(Terminal& term, const char* name, unsigned int length, int top, int cursor_row, int cursor_col) {
+    ed_fill(term, 0, 1, 0x1f);
+    ed_text(term, 0, 1, "EDIT ", 0x1f);
+    ed_text(term, 0, 6, name, 0x1f);
+
+    ed_fill(term, 1, 23, 0x0f);
+    int row = 0;
+    int col = 0;
+    for (unsigned int i = 0; i < length; i++) {
+        if (row >= top + 23) {
+            break;
+        }
+        char c = edit_buffer[i];
+        if (c == '\n') {
+            row++;
+            col = 0;
+        } else {
+            if (row >= top) {
+                ed_put(term, 1 + row - top, col, (unsigned char)c, 0x0f);
+            }
+            col++;
+            if (col == 80) {
+                col = 0;
+                row++;
+            }
+        }
+    }
+
+    ed_fill(term, 24, 1, 0x70);
+    int pos = 1;
+    ed_text(term, 24, pos, "Ln ", 0x70);
+    pos = pos + 3;
+    pos = ed_number(term, 24, pos, cursor_row + 1, 0x70);
+    ed_text(term, 24, pos, "  Col ", 0x70);
+    pos = pos + 6;
+    pos = ed_number(term, 24, pos, cursor_col + 1, 0x70);
+    ed_text(term, 24, pos, "  Size ", 0x70);
+    pos = pos + 7;
+    pos = ed_number(term, 24, pos, length, 0x70);
+    ed_text(term, 24, pos, "/16383  Home End PgUp PgDn Del  Esc: save and exit", 0x70);
+}
+
+void run_edit(Terminal& term, const char* name) {
+    if (!valid_name(name)) {
+        term.print("Usage: edit notes   (name up to 15 characters, no spaces)\n");
+        return;
+    }
+
+    int slot = find_file(name);
+    if (slot == -1) {
+        slot = create_file(name);
+        if (slot == -1) {
+            term.print("No free file slots (max 16).\n");
+            return;
+        }
+    }
+    if (files[slot].size > EDIT_MAX) {
+        term.print("File is too big to edit (max 16383 characters).\n");
+        return;
+    }
+
+    edit_buffer = (char*)kmalloc(EDIT_MAX + 2);
+    if (edit_buffer == 0) {
+        term.print("Out of memory!\n");
+        return;
+    }
+
+    unsigned int length = files[slot].size;
+    for (unsigned int i = 0; i < length; i++) {
+        edit_buffer[i] = files[slot].data[i];
+    }
+    edit_buffer[length] = 0;
+
+    unsigned int cursor = length;
+    int top = 0;
+    int want_col = 0;
+    int cursor_row = 0;
+    int cursor_col = 0;
+    bool vertical_move = false;
+
+    outb(0x3D4, 0x0A);
+    outb(0x3D5, 0x0E);
+    outb(0x3D4, 0x0B);
+    outb(0x3D5, 0x0F);
+
+    while (true) {
+        editor_position(edit_buffer, cursor, cursor_row, cursor_col);
+        if (!vertical_move) {
+            want_col = cursor_col;
+        }
+        if (cursor_row < top) {
+            top = cursor_row;
+        }
+        if (cursor_row > top + 22) {
+            top = cursor_row - 22;
+        }
+        editor_draw(term, name, length, top, cursor_row, cursor_col);
+        term.row = 1 + cursor_row - top;
+        term.col = cursor_col;
+        term.update_cursor();
+
+        char c = read_key();
+        vertical_move = false;
+
+        if (c == 27) {
+            break;
+        } else if (c == 3) {
+            if (cursor > 0) {
+                cursor--;
+            }
+        } else if (c == 4) {
+            if (cursor < length) {
+                cursor++;
+            }
+        } else if (c == 1) {
+            int target = editor_index_at(edit_buffer, length, cursor_row - 1, want_col);
+            if (target != -1) {
+                cursor = target;
+            }
+            vertical_move = true;
+        } else if (c == 2) {
+            int target = editor_index_at(edit_buffer, length, cursor_row + 1, want_col);
+            if (target != -1) {
+                cursor = target;
+            }
+            vertical_move = true;
+        } else if (c == 14) {
+            int target = editor_index_at(edit_buffer, length, cursor_row, 0);
+            if (target != -1) {
+                cursor = target;
+            }
+        } else if (c == 15) {
+            int target = editor_index_at(edit_buffer, length, cursor_row, 79);
+            if (target != -1) {
+                cursor = target;
+            }
+        } else if (c == 16) {
+            if (cursor < length) {
+                for (unsigned int i = cursor; i < length; i++) {
+                    edit_buffer[i] = edit_buffer[i + 1];
+                }
+                length--;
+            }
+        } else if (c == 17) {
+            int target_row = cursor_row - 22;
+            if (target_row < 0) {
+                target_row = 0;
+            }
+            int target = editor_index_at(edit_buffer, length, target_row, want_col);
+            if (target != -1) {
+                cursor = target;
+            }
+            vertical_move = true;
+        } else if (c == 18) {
+            int target = editor_index_at(edit_buffer, length, cursor_row + 22, want_col);
+            if (target != -1) {
+                cursor = target;
+            } else {
+                cursor = length;
+            }
+            vertical_move = true;
+        } else if (c == '\b') {
+            if (cursor > 0) {
+                for (unsigned int i = cursor - 1; i < length; i++) {
+                    edit_buffer[i] = edit_buffer[i + 1];
+                }
+                length--;
+                cursor--;
+            }
+        } else if (c == '\n' || (c >= 32 && c < 127)) {
+            if (length < EDIT_MAX) {
+                for (unsigned int i = length; i > cursor; i--) {
+                    edit_buffer[i] = edit_buffer[i - 1];
+                }
+                edit_buffer[cursor] = c;
+                length++;
+                cursor++;
+                edit_buffer[length] = 0;
+            }
+        }
+    }
+
+    char* data = (char*)kmalloc(length + 1);
+    term.color = 0x0f;
+    term.clear();
+    if (data == 0) {
+        kfree(edit_buffer);
+        edit_buffer = 0;
+        term.print("Out of memory! Changes not saved.\n");
+        return;
+    }
+    for (unsigned int i = 0; i < length; i++) {
+        data[i] = edit_buffer[i];
+    }
+    data[length] = 0;
+    kfree(edit_buffer);
+    edit_buffer = 0;
+    if (files[slot].data != 0) {
+        kfree(files[slot].data);
+    }
+    files[slot].data = data;
+    files[slot].size = length;
+
+    term.print("Saved ");
+    print_number(term, length);
+    term.print(" bytes to ");
+    term.print(name);
+    term.print("\n");
+}
+
+Terminal* g_term = 0;
+
+void api_print(const char* text) {
+    g_term->print(text);
+}
+
+void api_put_char(char c) {
+    g_term->put_char(c);
+}
+
+char api_read_key() {
+    return read_key();
+}
+
+void api_print_number(unsigned int number) {
+    print_number(*g_term, number);
+}
+
+unsigned int api_get_ticks() {
+    return ticks;
+}
+
+void api_set_color(unsigned char color) {
+    g_term->color = color;
+}
+
+const char* program_names[6] = {"hello", "countdown", "guess", 0, 0, 0};
+
+void run_program(Terminal& term, const char* name) {
+    int slot = -1;
+    for (int i = 0; i < 6; i++) {
+        if (program_names[i] != 0 && str_equal(program_names[i], name)) {
+            slot = i;
+        }
+    }
+    if (slot == -1) {
+        term.print("No such program. Type programs to see the list.\n");
+        return;
+    }
+
+    unsigned char* source = (unsigned char*)(0x30000 + slot * 2048);
+    unsigned char* target = (unsigned char*)0x400000;
+    for (int i = 0; i < 2048; i++) {
+        target[i] = source[i];
+    }
+
+    g_term = &term;
+    API api;
+    api.print = api_print;
+    api.put_char = api_put_char;
+    api.read_key = api_read_key;
+    api.print_number = api_print_number;
+    api.get_ticks = api_get_ticks;
+    api.set_color = api_set_color;
+
+    void (*entry)(API*) = (void (*)(API*))0x400000;
+    entry(&api);
+}
+
+void init_tasks() {
+    for (int i = 0; i < 4; i++) {
+        tasks[i].used = false;
+        tasks[i].stack = 0;
+        tasks[i].esp = 0;
+        tasks[i].name[0] = 0;
+        tasks[i].cell_first = 0;
+        tasks[i].cell_last = 0;
+    }
+    tasks[0].used = true;
+    copy_text(tasks[0].name, "shell");
+}
+
+void task_exit() {
+    asm volatile ("cli");
+    tasks[current_task].used = false;
+    asm volatile ("sti");
+    while (true) {
+        asm volatile ("hlt");
+    }
+}
+
+void task_spin() {
+    volatile unsigned short* screen = text_buf;
+    const char frames[4] = {'|', '/', '-', '\\'};
+    while (true) {
+        screen[72] = 0x0e00 | frames[(ticks / 10) % 4];
+    }
+}
+
+void task_count() {
+    volatile unsigned short* screen = text_buf;
+    unsigned int n = 0;
+    unsigned int last = ticks;
+    while (true) {
+        if (ticks - last >= 50) {
+            last = ticks;
+            n++;
+            unsigned int value = n;
+            for (int i = 5; i >= 0; i--) {
+                screen[64 + i] = 0x0b00 | ('0' + value % 10);
+                value = value / 10;
+            }
+        }
+    }
+}
+
+void task_blink() {
+    volatile unsigned short* screen = text_buf;
+    while (true) {
+        if ((ticks / 50) % 2 == 0) {
+            screen[70] = 0x2f20;
+        } else {
+            screen[70] = 0x4f20;
+        }
+    }
+}
+
+int spawn_task(const char* name, void (*function)(), int cell_first, int cell_last) {
+    int slot = -1;
+    for (int i = 1; i < 4; i++) {
+        if (!tasks[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == -1) {
+        return -1;
+    }
+
+    if (tasks[slot].stack != 0) {
+        kfree(tasks[slot].stack);
+        tasks[slot].stack = 0;
+    }
+    unsigned int* stack = (unsigned int*)kmalloc(4096);
+    if (stack == 0) {
+        return -2;
+    }
+
+    unsigned int* top = stack + 1024;
+    top--;
+    *top = (unsigned int)task_exit;
+    top--;
+    *top = 0x202;
+    top--;
+    *top = 0x08;
+    top--;
+    *top = (unsigned int)function;
+    for (int i = 0; i < 8; i++) {
+        top--;
+        *top = 0;
+    }
+
+    copy_text(tasks[slot].name, name);
+    tasks[slot].stack = stack;
+    tasks[slot].esp = (unsigned int)top;
+    tasks[slot].cell_first = cell_first;
+    tasks[slot].cell_last = cell_last;
+
+    asm volatile ("cli");
+    tasks[slot].used = true;
+    asm volatile ("sti");
+    return slot;
+}
+
+bool kill_task(const char* name) {
+    for (int i = 1; i < 4; i++) {
+        if (tasks[i].used && str_equal(tasks[i].name, name)) {
+            asm volatile ("cli");
+            tasks[i].used = false;
+            asm volatile ("sti");
+            if (tasks[i].stack != 0) {
+                kfree(tasks[i].stack);
+                tasks[i].stack = 0;
+            }
+            volatile unsigned short* screen = text_buf;
+            for (int c = tasks[i].cell_first; c <= tasks[i].cell_last; c++) {
+                screen[c] = 0x0720;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool split_two(const char* args, char* first, char* second) {
+    int i = 0;
+    while (args[i] != 0 && args[i] != ' ' && i < 15) {
+        first[i] = args[i];
+        i++;
+    }
+    first[i] = 0;
+    if (i == 0 || args[i] != ' ') {
+        return false;
+    }
+    while (args[i] == ' ') {
+        i++;
+    }
+    int j = 0;
+    while (args[i] != 0 && args[i] != ' ' && j < 15) {
+        second[j] = args[i];
+        i++;
+        j++;
+    }
+    second[j] = 0;
+    while (args[i] == ' ') {
+        i++;
+    }
+    return j > 0 && args[i] == 0;
+}
+
+bool contains_text(const char* text, const char* part) {
+    for (int i = 0; text[i] != 0; i++) {
+        int j = 0;
+        while (part[j] != 0 && text[i + j] == part[j]) {
+            j++;
+        }
+        if (part[j] == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void run_cp(Terminal& term, const char* args) {
+    char from[16];
+    char to[16];
+    if (!split_two(args, from, to)) {
+        term.print("Usage: cp notes notes2   (names up to 15 characters)\n");
+        return;
+    }
+    int source = find_file(from);
+    if (source == -1) {
+        term.print("No such file.\n");
+        return;
+    }
+    if (find_file(to) != -1) {
+        term.print("A file with that name already exists.\n");
+        return;
+    }
+    int slot = create_file(to);
+    if (slot == -1) {
+        term.print("No free file slots (max 16).\n");
+        return;
+    }
+    unsigned int size = files[source].size;
+    if (size > 0) {
+        char* data = (char*)kmalloc(size + 1);
+        if (data == 0) {
+            files[slot].used = false;
+            term.print("Out of memory!\n");
+            return;
+        }
+        for (unsigned int k = 0; k < size; k++) {
+            data[k] = files[source].data[k];
+        }
+        data[size] = 0;
+        files[slot].data = data;
+        files[slot].size = size;
+    }
+    if (disk_present) {
+        disk_save(term);
+    }
+    term.print("Copied ");
+    term.print(from);
+    term.print(" to ");
+    term.print(to);
+    term.print("\n");
+}
+
+void run_mv(Terminal& term, const char* args) {
+    char from[16];
+    char to[16];
+    if (!split_two(args, from, to)) {
+        term.print("Usage: mv oldname newname   (names up to 15 characters)\n");
+        return;
+    }
+    int source = find_file(from);
+    if (source == -1) {
+        term.print("No such file.\n");
+        return;
+    }
+    if (find_file(to) != -1) {
+        term.print("A file with that name already exists.\n");
+        return;
+    }
+    copy_text(files[source].name, to);
+    if (disk_present) {
+        disk_save(term);
+    }
+    term.print("Renamed ");
+    term.print(from);
+    term.print(" to ");
+    term.print(to);
+    term.print("\n");
+}
+
+void run_find(Terminal& term, const char* part) {
+    int count = 0;
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used && contains_text(files[i].name, part)) {
+            term.print(files[i].name);
+            term.print("  ");
+            print_number(term, files[i].size);
+            term.print(" bytes\n");
+            count++;
+        }
+    }
+    if (count == 0) {
+        term.print("No files match.\n");
+    }
+}
+
+void run_wc(Terminal& term, const char* name) {
+    int slot = find_file(name);
+    if (slot == -1) {
+        term.print("No such file.\n");
+        return;
+    }
+    unsigned int size = files[slot].size;
+    unsigned int lines = 0;
+    unsigned int words = 0;
+    bool in_word = false;
+    for (unsigned int k = 0; k < size; k++) {
+        char c = files[slot].data[k];
+        if (c == '\n') {
+            lines++;
+        }
+        if (c == ' ' || c == '\n' || c == '\t') {
+            in_word = false;
+        } else if (!in_word) {
+            in_word = true;
+            words++;
+        }
+    }
+    if (size > 0 && files[slot].data[size - 1] != '\n') {
+        lines++;
+    }
+    print_number(term, lines);
+    term.print(" lines, ");
+    print_number(term, words);
+    term.print(" words, ");
+    print_number(term, size);
+    term.print(" characters\n");
+}
+
+void run_command(Terminal& term, const char* command) {
+    if (command[0] == 0) {
+        return;
+    }
+
+    if (str_equal(command, "help")) {
+        term.print("Commands:\n");
+        term.print(" help clear about hi credits uptime ticks green echo <text>\n");
+        term.print(" mem alloc free N memtest history calc <a> <op> <b>\n");
+        term.print(" ls touch write append edit cat rm save load disk\n");
+        term.print(" cp <a> <b>   mv <a> <b>   find <text>   wc <file>\n");
+        term.print(" programs run <name>   tasks spawn <name> kill <name>\n");
+        term.print(" beep beep <hz> tune sound on/off sound mouse reboot\n");
+        term.print(" Tip: press Tab to finish a command or file name.\n");
+    } else if (str_equal(command, "clear")) {
+        term.clear();
+    } else if (str_equal(command, "about")) {
+        term.print("XIE - my own OS, written in C++ and assembly.\n");
+    } else if (str_equal(command, "hi")) {
+        term.print("Hello from XIE!\n");
+    } else if (str_equal(command, "credits")) {
+        term.print("XIE was built from scratch by me.\n");
+    } else if (str_equal(command, "uptime")) {
+        term.print("Uptime: ");
+        print_number(term, ticks / 100);
+        term.print(" seconds\n");
+    } else if (str_equal(command, "ticks")) {
+        term.print("Ticks: ");
+        print_number(term, ticks);
+        term.print("\n");
+    } else if (str_equal(command, "history")) {
+        if (history_count == 0) {
+            term.print("No history yet.\n");
+        } else {
+            for (int i = 0; i < history_count; i++) {
+                print_number(term, i + 1);
+                term.print(". ");
+                term.print(history[i]);
+                term.print("\n");
+            }
+        }
+    } else if (str_equal(command, "mem")) {
+        unsigned int used = 0;
+        unsigned int available = 0;
+        unsigned int blocks = 0;
+        Block* current = heap_first;
+        while (current != 0) {
+            if (current->free) {
+                available = available + current->size;
+            } else {
+                used = used + current->size;
+            }
+            blocks++;
+            current = current->next;
+        }
+        term.print("Heap used: ");
+        print_number(term, used);
+        term.print(" bytes, free: ");
+        print_number(term, available);
+        term.print(" bytes, blocks: ");
+        print_number(term, blocks);
+        term.print("\n");
+    } else if (str_equal(command, "alloc")) {
+        int slot = -1;
+        for (int i = 0; i < 8; i++) {
+            if (slots[i] == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == -1) {
+            term.print("All 8 slots are used. Free one first.\n");
+        } else {
+            void* block = kmalloc(1024);
+            if (block == 0) {
+                term.print("Out of memory!\n");
+            } else {
+                slots[slot] = block;
+                term.print("Slot ");
+                print_number(term, slot);
+                term.print(": 1024 bytes at address ");
+                print_number(term, (unsigned int)block);
+                term.print("\n");
+            }
+        }
+    } else if (starts_with(command, "free ")) {
+        int slot = command[5] - '0';
+        if (slot < 0 || slot > 7 || command[6] != 0) {
+            term.print("Usage: free 0 (any slot from 0 to 7)\n");
+        } else if (slots[slot] == 0) {
+            term.print("That slot is empty.\n");
+        } else {
+            kfree(slots[slot]);
+            slots[slot] = 0;
+            term.print("Freed slot ");
+            print_number(term, slot);
+            term.print(".\n");
+        }
+    } else if (str_equal(command, "memtest")) {
+        unsigned char* test = (unsigned char*)kmalloc(256);
+        if (test == 0) {
+            term.print("Out of memory!\n");
+        } else {
+            for (int i = 0; i < 256; i++) {
+                test[i] = i;
+            }
+            bool ok = true;
+            for (int i = 0; i < 256; i++) {
+                if (test[i] != i) {
+                    ok = false;
+                }
+            }
+            kfree(test);
+            if (ok) {
+                term.print("Memory test passed.\n");
+            } else {
+                term.print("Memory test FAILED.\n");
+            }
+        }
+    } else if (str_equal(command, "ls")) {
+        int count = 0;
+        for (int i = 0; i < 16; i++) {
+            if (files[i].used) {
+                term.print(files[i].name);
+                term.print("  ");
+                print_number(term, files[i].size);
+                term.print(" bytes\n");
+                count++;
+            }
+        }
+        if (count == 0) {
+            term.print("No files yet. Try: touch notes\n");
+        }
+    } else if (starts_with(command, "touch ")) {
+        const char* name = command + 6;
+        if (!valid_name(name)) {
+            term.print("Name must be 1 to 15 characters with no spaces.\n");
+        } else if (find_file(name) != -1) {
+            term.print("That file already exists.\n");
+        } else if (create_file(name) == -1) {
+            term.print("No free file slots (max 16).\n");
+        } else {
+            term.print("Created ");
+            term.print(name);
+            term.print("\n");
+        }
+    } else if (starts_with(command, "write ")) {
+        run_write(term, command + 6);
+    } else if (starts_with(command, "append ")) {
+        run_append(term, command + 7);
+    } else if (starts_with(command, "edit ")) {
+        run_edit(term, command + 5);
+    } else if (starts_with(command, "cat ")) {
+        int slot = find_file(command + 4);
+        if (slot == -1) {
+            term.print("No such file.\n");
+        } else if (files[slot].size == 0) {
+            term.print("(empty)\n");
+        } else {
+            term.print(files[slot].data);
+            term.print("\n");
+        }
+    } else if (starts_with(command, "rm ")) {
+        int slot = find_file(command + 3);
+        if (slot == -1) {
+            term.print("No such file.\n");
+        } else {
+            if (files[slot].data != 0) {
+                kfree(files[slot].data);
+            }
+            files[slot].data = 0;
+            files[slot].size = 0;
+            files[slot].used = false;
+            term.print("Removed.\n");
+        }
+    } else if (starts_with(command, "cp ")) {
+        run_cp(term, command + 3);
+    } else if (starts_with(command, "mv ")) {
+        run_mv(term, command + 3);
+    } else if (starts_with(command, "find ")) {
+        run_find(term, command + 5);
+    } else if (starts_with(command, "wc ")) {
+        run_wc(term, command + 3);
+    } else if (str_equal(command, "save")) {
+        int count = disk_save(term);
+        if (count >= 0) {
+            term.print("Saved ");
+            print_number(term, count);
+            term.print(" file(s) to the data disk.\n");
+        }
+    } else if (str_equal(command, "load")) {
+        int count = disk_load();
+        if (count < 0) {
+            term.print("Could not load. Is the data disk attached?\n");
+        } else if (count == 0) {
+            term.print("The data disk has no saved files yet.\n");
+        } else {
+            term.print("Loaded ");
+            print_number(term, count);
+            term.print(" file(s) from the data disk.\n");
+        }
+    } else if (str_equal(command, "disk")) {
+        if (disk_present) {
+            term.print("Data disk: found.\n");
+        } else {
+            term.print("Data disk: not found. Start QEMU with the second drive.\n");
+        }
+    } else if (str_equal(command, "programs")) {
+        for (int i = 0; i < 6; i++) {
+            if (program_names[i] != 0) {
+                term.print(program_names[i]);
+                term.print("\n");
+            }
+        }
+    } else if (starts_with(command, "run ")) {
+        run_program(term, command + 4);
+    } else if (str_equal(command, "tasks")) {
+        for (int i = 0; i < 4; i++) {
+            if (tasks[i].used) {
+                print_number(term, i);
+                term.print(". ");
+                term.print(tasks[i].name);
+                term.print("\n");
+            }
+        }
+    } else if (starts_with(command, "spawn ")) {
+        const char* name = command + 6;
+        void (*function)() = 0;
+        int first = 0;
+        int last = 0;
+        if (str_equal(name, "spin")) {
+            function = task_spin;
+            first = 72;
+            last = 72;
+        } else if (str_equal(name, "count")) {
+            function = task_count;
+            first = 64;
+            last = 69;
+        } else if (str_equal(name, "blink")) {
+            function = task_blink;
+            first = 70;
+            last = 70;
+        }
+
+        if (function == 0) {
+            term.print("Unknown task. Try: spin, count, blink\n");
+        } else {
+            bool running = false;
+            for (int i = 1; i < 4; i++) {
+                if (tasks[i].used && str_equal(tasks[i].name, name)) {
+                    running = true;
+                }
+            }
+            if (running) {
+                term.print("That task is already running.\n");
+            } else {
+                int result = spawn_task(name, function, first, last);
+                if (result == -1) {
+                    term.print("No free task slots (max 3 background tasks).\n");
+                } else if (result == -2) {
+                    term.print("Out of memory!\n");
+                } else {
+                    term.print("Started ");
+                    term.print(name);
+                    term.print("\n");
+                }
+            }
+        }
+    } else if (starts_with(command, "kill ")) {
+        if (kill_task(command + 5)) {
+            term.print("Stopped.\n");
+        } else {
+            term.print("No such task. Type tasks to see them.\n");
+        }
+    } else if (str_equal(command, "beep")) {
+        if (!sound_enabled) {
+            term.print("Sound is off. Type: sound on\n");
+        } else {
+            beep(800, 20);
+        }
+    } else if (starts_with(command, "beep ")) {
+        int position = 5;
+        int frequency = 0;
+        if (!sound_enabled) {
+            term.print("Sound is off. Type: sound on\n");
+        } else if (parse_int(command, position, frequency) && frequency >= 40 && frequency <= 5000) {
+            beep(frequency, 30);
+        } else {
+            term.print("Usage: beep 440   (a number from 40 to 5000)\n");
+        }
+    } else if (str_equal(command, "tune")) {
+        if (!sound_enabled) {
+            term.print("Sound is off. Type: sound on\n");
+        } else {
+            for (int i = 0; i < 8; i++) {
+                beep(scale_notes[i], 18);
+                wait_ticks(20);
+            }
+            for (int i = 6; i >= 0; i--) {
+                beep(scale_notes[i], 18);
+                wait_ticks(20);
+            }
+        }
+    } else if (str_equal(command, "sound on")) {
+        sound_enabled = true;
+        beep(800, 10);
+        term.print("Sound is on.\n");
+    } else if (str_equal(command, "sound off")) {
+        sound_enabled = false;
+        speaker_off();
+        term.print("Sound is off.\n");
+    } else if (str_equal(command, "sound")) {
+        if (sound_enabled) {
+            term.print("Sound is on. Type: sound off\n");
+        } else {
+            term.print("Sound is off. Type: sound on\n");
+        }
+    } else if (str_equal(command, "mouse")) {
+        if (mouse_present) {
+            term.print("Mouse: found. Packets received: ");
+            print_number(term, mouse_packets);
+            term.print("\nPosition: x=");
+            print_number(term, mouse_x);
+            term.print(" y=");
+            print_number(term, mouse_y);
+            term.print("\n");
+        } else {
+            term.print("Mouse: not found.\n");
+        }
+    } else if (str_equal(command, "reboot")) {
+        term.print("Restarting...\n");
+        reboot_now();
+    } else if (starts_with(command, "calc ")) {
+        run_calc(term, command + 5);
+    } else if (str_equal(command, "green")) {
+        term.color = 0x0a;
+        term.print("Text is now green.\n");
+    } else if (starts_with(command, "echo ")) {
+        term.print(command + 5);
+        term.print("\n");
+    } else {
+        term.print("Unknown command: ");
+        term.print(command);
+        term.print("\n");
+    }
+}
+
+void put_at(Terminal& term, int row, int col, unsigned char ch, unsigned char color) {
+    term.screen[row * 80 + col] = (color << 8) | ch;
+}
+
+void print_at(Terminal& term, int row, int col, const char* text, unsigned char color) {
+    for (int i = 0; text[i] != 0 && col + i < 80; i++) {
+        put_at(term, row, col + i, (unsigned char)text[i], color);
+    }
+}
+
+void fill_rect(Terminal& term, int row, int col, int height, int width, unsigned char color) {
+    for (int r = 0; r < height; r++) {
+        for (int c = 0; c < width; c++) {
+            put_at(term, row + r, col + c, ' ', color);
+        }
+    }
+}
+
+void hide_cursor() {
+    gfx_text_caret_on = false;
+    outb(0x3D4, 0x0A);
+    outb(0x3D5, 0x20);
+}
+
+void show_cursor(Terminal& term) {
+    gfx_text_caret_on = true;
+    outb(0x3D4, 0x0A);
+    outb(0x3D5, 0x0E);
+    outb(0x3D4, 0x0B);
+    outb(0x3D5, 0x0F);
+    term.update_cursor();
+}
+
+void number_to_text(unsigned int number, char* out) {
+    char digits[10];
+    int count = 0;
+    if (number == 0) {
+        digits[0] = '0';
+        count = 1;
+    }
+    while (number > 0) {
+        digits[count] = '0' + (number % 10);
+        count++;
+        number = number / 10;
+    }
+    for (int i = 0; i < count; i++) {
+        out[i] = digits[count - 1 - i];
+    }
+    out[count] = 0;
+}
+
+const int NUM_APPS = 6;
+const char* app_names[NUM_APPS] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings"};
+const char* app_symbols[NUM_APPS] = {"[=]", "[#]", "[+]", ">_", "~~o", "{*}"};
+const char* app_hints[NUM_APPS] = {"write", "browse", "math", "commands", "play", "options"};
+
+unsigned char texture_color() {
+    unsigned char bg = theme_desk[theme] >> 4;
+    return (bg << 4) | (bg + 8);
+}
+
+void draw_frame(Terminal& term, int row, int col, int height, int width, unsigned char color, bool dbl) {
+    unsigned char tl = dbl ? 0xC9 : 0xDA;
+    unsigned char tr = dbl ? 0xBB : 0xBF;
+    unsigned char bl = dbl ? 0xC8 : 0xC0;
+    unsigned char br = dbl ? 0xBC : 0xD9;
+    unsigned char hz = dbl ? 0xCD : 0xC4;
+    unsigned char vt = dbl ? 0xBA : 0xB3;
+    fill_rect(term, row, col, height, width, color);
+    put_at(term, row, col, tl, color);
+    put_at(term, row, col + width - 1, tr, color);
+    put_at(term, row + height - 1, col, bl, color);
+    put_at(term, row + height - 1, col + width - 1, br, color);
+    for (int i = 1; i < width - 1; i++) {
+        put_at(term, row, col + i, hz, color);
+        put_at(term, row + height - 1, col + i, hz, color);
+    }
+    for (int r = 1; r < height - 1; r++) {
+        put_at(term, row + r, col, vt, color);
+        put_at(term, row + r, col + width - 1, vt, color);
+    }
+}
+
+void draw_shadow(Terminal& term, int row, int col, int height, int width) {
+    for (int r = 1; r <= height; r++) {
+        if (row + r < 23 && col + width < 80) {
+            put_at(term, row + r, col + width, ' ', 0x00);
+        }
+    }
+    for (int c = 1; c <= width; c++) {
+        if (row + height < 23 && col + c < 80) {
+            put_at(term, row + height, col + c, ' ', 0x00);
+        }
+    }
+}
+
+const char* art_top[NUM_APPS] = {
+    "\xDA\xC4\xC4\xC4\xBF", " \xDC\xDC\xDC ", "\xDA\xC4\xC4\xC4\xBF",
+    "\xDA\xC4\xC4\xC4\xBF", "\xDA\xC4\xC4\xC4\xBF", "\xDA\xC4\xC4\xC4\xBF"
+};
+const char* art_mid[NUM_APPS] = {
+    "\xB3" "\xF0\xF0\xF0" "\xB3", "\xDB\xDB\xDB\xDB\xDB", "\xB3" "789" "\xB3",
+    "\xB3" ">_ " "\xB3", "\xB3" "~~o" "\xB3", "\xB3 " "\x0F" " \xB3"
+};
+const unsigned char art_fg[NUM_APPS] = {0x0F, 0x0E, 0x0F, 0x0F, 0x0A, 0x0B};
+const int menu_rows[9] = {11, 12, 13, 14, 15, 17, 18, 20, 21};
+
+void restart_system(Terminal& term) {
+    draw_frame(term, 10, 24, 5, 32, 0x4f, true);
+    print_at(term, 12, 33, "Restarting...", 0x4f);
+    beep(500, 12);
+    wait_ticks(15);
+    reboot_now();
+}
+
+void shut_down(Terminal& term) {
+    hide_cursor();
+    fill_rect(term, 0, 0, 25, 80, 0x00);
+    const char* message = "It's now safe to turn off your computer.";
+    print_at(term, 12, (80 - text_length(message)) / 2, message, 0x06);
+    beep(784, 10);
+    wait_ticks(12);
+    beep(523, 20);
+    wait_ticks(30);
+    power_off();
+}
+
+int menu_item_at(int col, int row) {
+    if (col < 3 || col > 22) {
+        return -1;
+    }
+    for (int i = 0; i < 9; i++) {
+        if (row == menu_rows[i]) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void draw_start_menu(Terminal& term, int menu_sel) {
+    unsigned char accent = theme_title[theme];
+    draw_frame(term, 10, 0, 13, 24, 0x70, false);
+    fill_rect(term, 11, 1, 11, 3, accent);
+    int name_length = text_length(os_name);
+    if (name_length > 10) {
+        name_length = 10;
+    }
+    for (int i = 0; i < name_length; i++) {
+        put_at(term, 21 - name_length + i, 2, os_name[i], accent);
+    }
+    const char* items[9] = {"Notes", "Files", "Calculator", "Terminal", "Snake", "Settings", "System Info", "Restart...", "Shut Down..."};
+    for (int i = 0; i < 9; i++) {
+        unsigned char color = (i == menu_sel) ? accent : 0x70;
+        fill_rect(term, menu_rows[i], 4, 1, 19, color);
+        print_at(term, menu_rows[i], 6, items[i], color);
+    }
+    for (int c = 4; c < 23; c++) {
+        put_at(term, 16, c, 0xC4, 0x70);
+        put_at(term, 19, c, 0xC4, 0x70);
+    }
+}
+
+struct Win {
+    bool open;
+    int row;
+    int col;
+    int h;
+    int w;
+};
+
+Win wins[2] = {{false, 3, 22, 13, 28}, {false, 8, 34, 12, 42}};
+int win_order[2] = {0, 1};
+const char* win_titles[2] = {"Calculator", "System Info"};
+int drag_win = -1;
+
+int calc_acc = 0;
+int calc_cur = 0;
+char calc_op = 0;
+bool calc_new = true;
+bool calc_error = false;
+
+void calc_apply() {
+    if (calc_op == 0) {
+        calc_acc = calc_cur;
+    } else if (calc_op == '+') {
+        calc_acc = calc_acc + calc_cur;
+    } else if (calc_op == '-') {
+        calc_acc = calc_acc - calc_cur;
+    } else if (calc_op == '*') {
+        calc_acc = calc_acc * calc_cur;
+    } else if (calc_op == '/') {
+        if (calc_cur == 0) {
+            calc_error = true;
+            calc_acc = 0;
+        } else {
+            calc_acc = calc_acc / calc_cur;
+        }
+    }
+    calc_cur = calc_acc;
+}
+
+bool is_calc_key(char c) {
+    return (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '*' || c == '/' ||
+           c == '=' || c == 'c' || c == 'C' || c == '\b' || c == '\n';
+}
+
+void calc_press(char key) {
+    if (key == 'C' || key == 'c') {
+        calc_acc = 0;
+        calc_cur = 0;
+        calc_op = 0;
+        calc_new = true;
+        calc_error = false;
+        return;
+    }
+    if (calc_error) {
+        return;
+    }
+    if (key == '\n') {
+        key = '=';
+    }
+    if (key >= '0' && key <= '9') {
+        if (calc_new) {
+            calc_cur = 0;
+            calc_new = false;
+        }
+        if (calc_cur < 100000000) {
+            calc_cur = calc_cur * 10 + (key - '0');
+        }
+    } else if (key == '\b') {
+        if (!calc_new) {
+            calc_cur = calc_cur / 10;
+        }
+    } else if (key == '=') {
+        if (!calc_new) {
+            calc_apply();
+        }
+        calc_op = 0;
+        calc_new = true;
+    } else if (key == '+' || key == '-' || key == '*' || key == '/') {
+        if (!calc_new) {
+            calc_apply();
+        }
+        calc_op = key;
+        calc_new = true;
+    }
+}
+
+char calc_button_at(int col, int row, int win_col, int win_row) {
+    const char keys[16] = {'7', '8', '9', '/', '4', '5', '6', '*', '1', '2', '3', '-', '0', 'C', '=', '+'};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            int button_row = win_row + 4 + i * 2;
+            int button_col = win_col + 2 + j * 6;
+            if (row == button_row && col >= button_col - 1 && col <= button_col + 3) {
+                return keys[i * 4 + j];
+            }
+        }
+    }
+    return 0;
+}
+
+int front_window() {
+    for (int k = 1; k >= 0; k--) {
+        if (wins[win_order[k]].open) {
+            return win_order[k];
+        }
+    }
+    return -1;
+}
+
+void bring_to_front(int id) {
+    int position = 0;
+    for (int k = 0; k < 2; k++) {
+        if (win_order[k] == id) {
+            position = k;
+        }
+    }
+    for (int k = position; k < 1; k++) {
+        win_order[k] = win_order[k + 1];
+    }
+    win_order[1] = id;
+}
+
+void open_window(int id) {
+    wins[id].open = true;
+    bring_to_front(id);
+}
+
+int window_at(int col, int row) {
+    for (int k = 1; k >= 0; k--) {
+        int id = win_order[k];
+        if (wins[id].open && row >= wins[id].row && row < wins[id].row + wins[id].h &&
+            col >= wins[id].col && col < wins[id].col + wins[id].w) {
+            return id;
+        }
+    }
+    return -1;
+}
+
+int taskbar_window_at(int col) {
+    int n = 0;
+    for (int id = 0; id < 2; id++) {
+        if (wins[id].open) {
+            int x = 19 + n * 15;
+            if (col >= x && col <= x + 13) {
+                return id;
+            }
+            n++;
+        }
+    }
+    return -1;
+}
+
+int print_num_at(Terminal& term, int row, int col, unsigned int value, unsigned char color) {
+    char text[16];
+    number_to_text(value, text);
+    print_at(term, row, col, text, color);
+    return col + text_length(text);
+}
+
+void draw_calc_body(Terminal& term, int r, int c) {
+    fill_rect(term, r + 2, c + 2, 1, 24, 0x07);
+    char text[16];
+    if (calc_error) {
+        copy_text(text, "Error");
+    } else {
+        unsigned int magnitude = calc_cur < 0 ? (unsigned int)(-calc_cur) : (unsigned int)calc_cur;
+        char digits[16];
+        number_to_text(magnitude, digits);
+        int pos = 0;
+        if (calc_cur < 0) {
+            text[pos] = '-';
+            pos++;
+        }
+        for (int i = 0; digits[i] != 0; i++) {
+            text[pos] = digits[i];
+            pos++;
+        }
+        text[pos] = 0;
+    }
+    print_at(term, r + 2, c + 26 - text_length(text), text, 0x0F);
+
+    const char keys[16] = {'7', '8', '9', '/', '4', '5', '6', '*', '1', '2', '3', '-', '0', 'C', '=', '+'};
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            char k = keys[i * 4 + j];
+            unsigned char color = 0x70;
+            if (k == '/' || k == '*' || k == '-' || k == '+') {
+                color = 0x71;
+            } else if (k == 'C') {
+                color = 0x74;
+            } else if (k == '=') {
+                color = 0x72;
+            }
+            int br = r + 4 + i * 2;
+            int bc = c + 2 + j * 6;
+            put_at(term, br, bc, '[', color);
+            put_at(term, br, bc + 1, k, color);
+            put_at(term, br, bc + 2, ']', color);
+        }
+    }
+    print_at(term, r + 11, c + 2, "Click or type the keys", 0x78);
+}
+
+void draw_sysinfo_body(Terminal& term, int r, int c) {
+    unsigned int used = 0;
+    unsigned int available = 0;
+    Block* block = heap_first;
+    while (block != 0) {
+        if (block->free) {
+            available = available + block->size;
+        } else {
+            used = used + block->size;
+        }
+        block = block->next;
+    }
+    int file_count = 0;
+    for (int i = 0; i < 16; i++) {
+        if (files[i].used) {
+            file_count++;
+        }
+    }
+    int end = 0;
+    print_at(term, r + 2, c + 3, "System:", 0x70);
+    print_at(term, r + 2, c + 14, os_name, 0x70);
+    print_at(term, r + 3, c + 3, "Uptime:", 0x70);
+    end = print_num_at(term, r + 3, c + 14, ticks / 100, 0x70);
+    print_at(term, r + 3, end, " seconds", 0x70);
+    print_at(term, r + 4, c + 3, "Heap used:", 0x70);
+    end = print_num_at(term, r + 4, c + 14, used, 0x70);
+    print_at(term, r + 4, end, " bytes", 0x70);
+    print_at(term, r + 5, c + 3, "Heap free:", 0x70);
+    end = print_num_at(term, r + 5, c + 14, available, 0x70);
+    print_at(term, r + 5, end, " bytes", 0x70);
+    print_at(term, r + 6, c + 3, "Files:", 0x70);
+    end = print_num_at(term, r + 6, c + 14, file_count, 0x70);
+    print_at(term, r + 6, end, " of 16", 0x70);
+    print_at(term, r + 7, c + 3, "Data disk:", 0x70);
+    print_at(term, r + 7, c + 14, disk_present ? "found" : "not found", 0x70);
+    print_at(term, r + 8, c + 3, "Mouse:", 0x70);
+    print_at(term, r + 8, c + 14, mouse_present ? "found" : "not found", 0x70);
+    print_at(term, r + 9, c + 3, "Theme:", 0x70);
+    print_at(term, r + 9, c + 14, theme_names[theme], 0x70);
+}
+
+void draw_window(Terminal& term, int id, bool focused) {
+    int r = wins[id].row;
+    int c = wins[id].col;
+    int h = wins[id].h;
+    int w = wins[id].w;
+    draw_shadow(term, r, c, h, w);
+    draw_frame(term, r, c, h, w, 0x70, true);
+    unsigned char title_color = focused ? theme_title[theme] : 0x78;
+    if (drag_win == id) {
+        title_color = 0x4f;
+    }
+    fill_rect(term, r, c + 1, 1, w - 2, title_color);
+    put_at(term, r, c + 2, 0x04, title_color);
+    print_at(term, r, c + 4, win_titles[id], title_color);
+    print_at(term, r, c + w - 5, "[X]", 0x70);
+    if (id == 0) {
+        draw_calc_body(term, r, c);
+    } else {
+        draw_sysinfo_body(term, r, c);
+    }
+}
+
+const char* dino_px[4] = {
+    ".g.GGGG.",
+    "gGGGKGGG",
+    "GGggggGG",
+    ".GWGWGG."
+};
+
+unsigned char dino_color(char ch, unsigned char button_bg) {
+    if (ch == 'G') {
+        return 10;
+    }
+    if (ch == 'g') {
+        return 2;
+    }
+    if (ch == 'K') {
+        return 0;
+    }
+    if (ch == 'W') {
+        return 15;
+    }
+    return button_bg;
+}
+
+void draw_dino(Terminal& term, int row, int col, unsigned char button_bg) {
+    for (int pair = 0; pair < 2; pair++) {
+        for (int c = 0; c < 8; c++) {
+            unsigned char top = dino_color(dino_px[pair * 2][c], button_bg);
+            unsigned char bottom = dino_color(dino_px[pair * 2 + 1][c], button_bg);
+            unsigned char ch;
+            unsigned char attr;
+            if (top == bottom) {
+                if (top < 8) {
+                    ch = ' ';
+                    attr = top << 4;
+                } else {
+                    ch = 0xDB;
+                    attr = (button_bg << 4) | top;
+                }
+            } else if (bottom < 8) {
+                ch = 0xDF;
+                attr = (bottom << 4) | top;
+            } else if (top < 8) {
+                ch = 0xDC;
+                attr = (top << 4) | bottom;
+            } else {
+                ch = 0xDF;
+                attr = (button_bg << 4) | top;
+            }
+            put_at(term, row + pair, col + c, ch, attr);
+        }
+    }
+}
+
+void draw_start_button(Terminal& term, bool pressed) {
+    unsigned char face = pressed ? 0x0F : 0x70;
+    unsigned char button_bg = pressed ? 0 : 7;
+    fill_rect(term, 23, 0, 2, 17, face);
+    for (int r = 23; r <= 24; r++) {
+        put_at(term, r, 0, 0xDD, pressed ? 0x08 : 0x7F);
+        put_at(term, r, 16, 0xDE, pressed ? 0x07 : 0x70);
+    }
+    draw_dino(term, 23, 2, button_bg);
+    int name_length = text_length(os_name);
+    if (name_length > 5) {
+        name_length = 5;
+    }
+    for (int i = 0; i < name_length; i++) {
+        put_at(term, 23, 11 + i, os_name[i], pressed ? 0x08 : 0x78);
+    }
+    print_at(term, 24, 11, "Start", face);
+}
+
+void draw_desktop(Terminal& term, int selected, bool menu_open, int menu_sel) {
+    unsigned char desk_color = theme_desk[theme];
+    unsigned char bg = desk_color & 0xF0;
+    unsigned char accent = theme_title[theme];
+
+    fill_rect(term, 0, 0, 23, 80, desk_color);
+
+    const char* mark[5] = {
+        "#   #   #####   #####",
+        " # #      #     #",
+        "  #       #     ####",
+        " # #      #     #",
+        "#   #   #####   #####"
+    };
+    unsigned char mark_color = bg | ((bg >> 4) + 8);
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; mark[r][c] != 0; c++) {
+            if (mark[r][c] == '#') {
+                put_at(term, 14 + r, 52 + c, 0xDB, mark_color);
+            }
+        }
+    }
+
+    for (int i = 0; i < NUM_APPS; i++) {
+        int top = i * 4;
+        unsigned char art_color = bg | art_fg[i];
+        print_at(term, top, 3, art_top[i], art_color);
+        print_at(term, top + 1, 3, art_mid[i], art_color);
+        unsigned char label_color = (i == selected) ? accent : (bg | 0x0F);
+        const char* name = app_names[i];
+        print_at(term, top + 2, (11 - text_length(name)) / 2, name, label_color);
+    }
+
+    print_at(term, 1, 14, "Click an icon, then double-click it (or press Enter) to open.", bg | 0x0F);
+    print_at(term, 2, 14, "Up/Down: choose   S: Start   Tab: switch window   R: restart", bg | 0x0F);
+    if (disk_present) {
+        print_at(term, 21, 14, "Data disk: found", bg | 0x0F);
+    } else {
+        print_at(term, 21, 14, "Data disk: not found - notes will not be saved", bg | 0x0E);
+    }
+    if (mouse_present) {
+        print_at(term, 22, 14, "Mouse: found", bg | 0x0F);
+    } else {
+        print_at(term, 22, 14, "Mouse: not found - use the keyboard", bg | 0x0E);
+    }
+
+    fill_rect(term, 23, 0, 2, 80, 0x70);
+    draw_start_button(term, menu_open);
+    put_at(term, 24, 72, 0x0D, 0x70);
+
+    int button_slot = 0;
+    for (int id = 0; id < 2; id++) {
+        if (wins[id].open) {
+            int x = 19 + button_slot * 15;
+            unsigned char button_color = (id == front_window()) ? 0x0F : 0x70;
+            fill_rect(term, 23, x, 2, 14, button_color);
+            put_at(term, 24, x + 1, 0x04, button_color);
+            print_at(term, 24, x + 3, win_titles[id], button_color);
+            button_slot++;
+        }
+    }
+
+    for (int k = 0; k < 2; k++) {
+        int id = win_order[k];
+        if (wins[id].open) {
+            draw_window(term, id, id == front_window());
+        }
+    }
+
+    if (menu_open) {
+        draw_start_menu(term, menu_sel);
+    }
+    draw_clock();
+}
+
+void draw_title_bar(Terminal& term, const char* title, unsigned char color) {
+    fill_rect(term, 0, 0, 1, 80, color);
+    put_at(term, 0, 1, 0x04, color);
+    print_at(term, 0, 3, title, color);
+}
+
+void draw_app_screen(Terminal& term, const char* title, const char* hint) {
+    term.color = 0x0f;
+    term.clear();
+    draw_title_bar(term, title, theme_title[theme]);
+    fill_rect(term, 24, 0, 1, 80, theme_bar[theme]);
+    print_at(term, 24, 1, hint, theme_bar[theme]);
+    draw_clock();
+    term.row = 2;
+    term.col = 0;
+    term.update_cursor();
+}
+
+void draw_calculator(Terminal& term) {
+    draw_app_screen(term, "Calculator", "Type like 12 * 4 and press Enter    Esc: back to the desktop");
+    term.print("Examples: 5 + 3    10 - 20    6 * 7    7 / 2\n\n");
+}
+
+void run_calculator(Terminal& term) {
+    char buffer[80];
+    int length = 0;
+    draw_calculator(term);
+
+    while (true) {
+        term.print("> ");
+        length = 0;
+        while (true) {
+            char c = read_key();
+            if (c == 27) {
+                return;
+            } else if (c == '\n') {
+                break;
+            } else if (c == '\b') {
+                if (length > 0) {
+                    length--;
+                    term.put_char('\b');
+                }
+            } else if (c >= 32 && c < 127 && length < 60) {
+                buffer[length] = c;
+                length++;
+                term.put_char(c);
+            }
+        }
+        buffer[length] = 0;
+        term.put_char('\n');
+        if (length > 0) {
+            run_calc(term, buffer);
+        }
+        if (term.row >= 20) {
+            draw_calculator(term);
+        }
+    }
+}
+
+void run_notes(Terminal& term) {
+    int selected = 0;
+    while (true) {
+        int list[16];
+        int count = 0;
+        for (int i = 0; i < 16; i++) {
+            if (files[i].used) {
+                list[count] = i;
+                count++;
+            }
+        }
+        int total = count + 1;
+        if (selected >= total) {
+            selected = total - 1;
+        }
+
+        draw_app_screen(term, "Notes", "Up/Down: choose    Enter: open    Esc: back to the desktop");
+        hide_cursor();
+        print_at(term, 2, 4, "Pick a note to edit, or start a new one:", 0x0f);
+        for (int i = 0; i < total; i++) {
+            unsigned char color = (i == selected) ? 0x2f : 0x70;
+            fill_rect(term, 4 + i, 4, 1, 40, color);
+            if (i < count) {
+                print_at(term, 4 + i, 6, files[list[i]].name, color);
+                char size_text[16];
+                number_to_text(files[list[i]].size, size_text);
+                print_at(term, 4 + i, 26, size_text, color);
+                print_at(term, 4 + i, 27 + text_length(size_text), "bytes", color);
+            } else {
+                print_at(term, 4 + i, 6, "+ New note", color);
+            }
+        }
+        if (disk_present) {
+            print_at(term, 22, 4, "Notes are saved to the data disk automatically.", 0x0b);
+        } else {
+            print_at(term, 22, 4, "No data disk: notes will be lost when you close QEMU.", 0x0e);
+        }
+
+        char c = read_key();
+        if (c == 27) {
+            return;
+        } else if (c == 1 || c == 3) {
+            if (selected > 0) {
+                selected--;
+            }
+        } else if (c == 2 || c == 4) {
+            if (selected < total - 1) {
+                selected++;
+            }
+        } else if (c == '\n') {
+            char name[16];
+            bool is_new = (selected == count);
+            if (is_new) {
+                for (int n = 1; n < 100; n++) {
+                    name[0] = 'n';
+                    name[1] = 'o';
+                    name[2] = 't';
+                    name[3] = 'e';
+                    int len = 4;
+                    if (n >= 10) {
+                        name[len] = '0' + n / 10;
+                        len++;
+                    }
+                    name[len] = '0' + n % 10;
+                    len++;
+                    name[len] = 0;
+                    if (find_file(name) == -1) {
+                        break;
+                    }
+                }
+            } else {
+                copy_text(name, files[list[selected]].name);
+            }
+
+            show_cursor(term);
+            run_edit(term, name);
+            hide_cursor();
+
+            if (is_new) {
+                int slot = find_file(name);
+                if (slot != -1 && files[slot].size == 0) {
+                    if (files[slot].data != 0) {
+                        kfree(files[slot].data);
+                    }
+                    files[slot].data = 0;
+                    files[slot].used = false;
+                }
+            }
+            if (disk_present) {
+                disk_save(term);
+            }
+        }
+    }
+}
+
+const int NUM_COMMANDS = 39;
+const char* command_names[NUM_COMMANDS] = {
+    "help", "clear", "about", "hi", "credits", "uptime", "ticks", "green", "echo",
+    "mem", "alloc", "free", "memtest", "history", "calc", "ls", "touch", "write",
+    "append", "edit", "cat", "rm", "save", "load", "disk", "programs", "run",
+    "tasks", "spawn", "kill", "beep", "tune", "sound", "mouse", "reboot",
+    "cp", "mv", "find", "wc"
+};
+
+void tab_complete(Terminal& term, char* buffer, int& length) {
+    buffer[length] = 0;
+    int word_start = 0;
+    for (int i = 0; i < length; i++) {
+        if (buffer[i] == ' ') {
+            word_start = i + 1;
+        }
+    }
+    const char* prefix = buffer + word_start;
+    int prefix_len = length - word_start;
+
+    const char* matches[48];
+    int match_count = 0;
+    if (word_start == 0) {
+        for (int i = 0; i < NUM_COMMANDS; i++) {
+            if (starts_with(command_names[i], prefix)) {
+                matches[match_count] = command_names[i];
+                match_count++;
+            }
+        }
+    } else if (starts_with(buffer, "run ")) {
+        for (int i = 0; i < 6; i++) {
+            if (program_names[i] != 0 && starts_with(program_names[i], prefix)) {
+                matches[match_count] = program_names[i];
+                match_count++;
+            }
+        }
+    } else {
+        for (int i = 0; i < 16; i++) {
+            if (files[i].used && starts_with(files[i].name, prefix)) {
+                matches[match_count] = files[i].name;
+                match_count++;
+            }
+        }
+    }
+
+    if (match_count == 0) {
+        beep(300, 3);
+        return;
+    }
+
+    int common = text_length(matches[0]);
+    for (int m = 1; m < match_count; m++) {
+        int k = 0;
+        while (k < common && matches[m][k] == matches[0][k]) {
+            k++;
+        }
+        common = k;
+    }
+
+    bool added = false;
+    while (prefix_len < common && length < 78) {
+        buffer[length] = matches[0][prefix_len];
+        term.put_char(buffer[length]);
+        length++;
+        prefix_len++;
+        added = true;
+    }
+    buffer[length] = 0;
+
+    if (match_count == 1) {
+        if (length > 0 && length < 78 && buffer[length - 1] != ' ') {
+            buffer[length] = ' ';
+            term.put_char(' ');
+            length++;
+            buffer[length] = 0;
+        }
+    } else if (!added) {
+        term.put_char('\n');
+        for (int m = 0; m < match_count; m++) {
+            term.print(matches[m]);
+            term.print("  ");
+        }
+        term.put_char('\n');
+        term.print("> ");
+        for (int i = 0; i < length; i++) {
+            term.put_char(buffer[i]);
+        }
+    }
+}
+
+void run_shell(Terminal& term) {
+    term.color = 0x0f;
+    term.clear();
+    show_cursor(term);
+    term.print("XIE Terminal - help for commands, Tab completes, Esc returns to the desktop.\n\n> ");
+
+    char buffer[80];
+    int length = 0;
+
+    while (true) {
+        char c = read_key();
+
+        if (c == 27) {
+            return;
+        } else if (c == '\t') {
+            tab_complete(term, buffer, length);
+        } else if (c == '\n') {
+            term.put_char('\n');
+            buffer[length] = 0;
+            save_history(buffer);
+            history_pos = history_count;
+            run_command(term, buffer);
+            length = 0;
+            term.print("> ");
+        } else if (c == 1) {
+            if (history_pos > 0) {
+                history_pos--;
+                replace_line(term, buffer, length, history[history_pos]);
+            }
+        } else if (c == 2) {
+            if (history_pos < history_count) {
+                history_pos++;
+                if (history_pos == history_count) {
+                    replace_line(term, buffer, length, "");
+                } else {
+                    replace_line(term, buffer, length, history[history_pos]);
+                }
+            }
+        } else if (c == '\b') {
+            if (length > 0) {
+                length--;
+                term.put_char('\b');
+            }
+        } else if (c >= 32 && c < 127 && length < 78) {
+            buffer[length] = c;
+            length++;
+            term.put_char(c);
+        }
+    }
+}
+
+const int SNAKE_W = 36;
+const int SNAKE_H = 21;
+unsigned char snake_x[400];
+unsigned char snake_y[400];
+unsigned int random_state = 12345;
+
+const char* speed_names[4] = {"Slow", "Normal", "Fast", "Insane"};
+int speed_intervals[4] = {16, 12, 8, 5};
+const char* color_names[5] = {"Green", "Yellow", "Cyan", "Pink", "White"};
+unsigned char head_colors[5] = {0x0a, 0x0e, 0x0b, 0x0d, 0x0f};
+unsigned char body_colors[5] = {0x02, 0x06, 0x03, 0x05, 0x07};
+int snake_speed = 1;
+int snake_color = 0;
+int snake_best = 0;
+
+unsigned int random_next() {
+    random_state = random_state * 1103515245 + 12345;
+    return (random_state >> 16) & 0x7FFF;
+}
+
+void snake_draw_cell(Terminal& term, int x, int y, unsigned char ch, unsigned char color) {
+    put_at(term, 2 + y, 4 + x * 2, ch, color);
+    put_at(term, 2 + y, 5 + x * 2, ch, color);
+}
+
+void snake_show_score(Terminal& term, int score) {
+    fill_rect(term, 0, 20, 1, 20, theme_title[theme]);
+    print_at(term, 0, 20, "Score: ", theme_title[theme]);
+    char text[16];
+    number_to_text(score, text);
+    print_at(term, 0, 27, text, theme_title[theme]);
+}
+
+void snake_place_food(int& food_x, int& food_y, int length) {
+    while (true) {
+        food_x = random_next() % SNAKE_W;
+        food_y = random_next() % SNAKE_H;
+        bool on_snake = false;
+        for (int i = 0; i < length; i++) {
+            if (snake_x[i] == food_x && snake_y[i] == food_y) {
+                on_snake = true;
+            }
+        }
+        if (!on_snake) {
+            return;
+        }
+    }
+}
+
+bool snake_menu(Terminal& term) {
+    int selected = 0;
+    while (true) {
+        draw_app_screen(term, "Snake", "Up/Down: choose    Left/Right: change    Enter: select    Esc: back");
+        hide_cursor();
+
+        print_at(term, 3, 35, "S N A K E", 0x0a);
+        print_at(term, 4, 24, "Choose your settings, then start", 0x08);
+
+        for (int i = 0; i < 4; i++) {
+            unsigned char color = (i == selected) ? 0x2f : 0x70;
+            int row = 7 + i * 2;
+            fill_rect(term, row, 20, 1, 40, color);
+
+            if (i == 0) {
+                print_at(term, row, 23, "Speed", color);
+                print_at(term, row, 34, "<", color);
+                print_at(term, row, 36, speed_names[snake_speed], color);
+                print_at(term, row, 45, ">", color);
+            } else if (i == 1) {
+                print_at(term, row, 23, "Snake color", color);
+                print_at(term, row, 34, "<", color);
+                print_at(term, row, 36, color_names[snake_color], color);
+                print_at(term, row, 45, ">", color);
+                put_at(term, row, 48, 0xDB, head_colors[snake_color]);
+                put_at(term, row, 49, 0xDB, head_colors[snake_color]);
+                for (int k = 50; k < 54; k++) {
+                    put_at(term, row, k, 0xDB, body_colors[snake_color]);
+                }
+            } else if (i == 2) {
+                print_at(term, row, 23, "Start game", color);
+            } else {
+                print_at(term, row, 23, "Back to desktop", color);
+            }
+        }
+
+        print_at(term, 16, 30, "Best this session: ", 0x0b);
+        char best_text[16];
+        number_to_text(snake_best, best_text);
+        print_at(term, 16, 49, best_text, 0x0b);
+
+        char c = read_key();
+        if (c == 27) {
+            return false;
+        } else if (c == 1) {
+            if (selected > 0) {
+                selected--;
+                beep(1000, 2);
+            }
+        } else if (c == 2) {
+            if (selected < 3) {
+                selected++;
+                beep(1000, 2);
+            }
+        } else if (c == 3) {
+            if (selected == 0) {
+                snake_speed = (snake_speed + 3) % 4;
+                beep(900, 2);
+            } else if (selected == 1) {
+                snake_color = (snake_color + 4) % 5;
+                beep(900, 2);
+            }
+        } else if (c == 4) {
+            if (selected == 0) {
+                snake_speed = (snake_speed + 1) % 4;
+                beep(900, 2);
+            } else if (selected == 1) {
+                snake_color = (snake_color + 1) % 5;
+                beep(900, 2);
+            }
+        } else if (c == '\n') {
+            if (selected == 0) {
+                snake_speed = (snake_speed + 1) % 4;
+                beep(900, 2);
+            } else if (selected == 1) {
+                snake_color = (snake_color + 1) % 5;
+                beep(900, 2);
+            } else if (selected == 2) {
+                beep(1400, 4);
+                return true;
+            } else {
+                return false;
+            }
+        }
+    }
+}
+
+void snake_play(Terminal& term) {
+    unsigned char head_color = head_colors[snake_color];
+    unsigned char body_color = body_colors[snake_color];
+
+    while (true) {
+        draw_app_screen(term, "Snake", "Arrows: steer    Esc: back to the menu");
+        hide_cursor();
+
+        for (int c = 3; c <= 76; c++) {
+            put_at(term, 1, c, 0xDB, 0x09);
+            put_at(term, 23, c, 0xDB, 0x09);
+        }
+        for (int r = 1; r <= 23; r++) {
+            put_at(term, r, 3, 0xDB, 0x09);
+            put_at(term, r, 76, 0xDB, 0x09);
+        }
+
+        int length = 3;
+        for (int i = 0; i < length; i++) {
+            snake_x[i] = 18 - i;
+            snake_y[i] = 10;
+        }
+        int dx = 1;
+        int dy = 0;
+        int score = 0;
+        bool alive = true;
+        bool turned = false;
+        int food_x = 0;
+        int food_y = 0;
+        random_state = ticks + 7;
+        snake_place_food(food_x, food_y, length);
+
+        for (int i = 0; i < length; i++) {
+            snake_draw_cell(term, snake_x[i], snake_y[i], 0xDB, i == 0 ? head_color : body_color);
+        }
+        snake_draw_cell(term, food_x, food_y, 0x04, 0x0c);
+        snake_show_score(term, score);
+
+        asm volatile ("cli");
+        key_tail = key_head;
+        asm volatile ("sti");
+
+        unsigned int last_move = ticks;
+
+        while (alive) {
+            char c = poll_key();
+            while (c != 0) {
+                if (c == 27) {
+                    return;
+                }
+                if (!turned) {
+                    if (c == 1 && dy == 0) {
+                        dx = 0;
+                        dy = -1;
+                        turned = true;
+                    } else if (c == 2 && dy == 0) {
+                        dx = 0;
+                        dy = 1;
+                        turned = true;
+                    } else if (c == 3 && dx == 0) {
+                        dx = -1;
+                        dy = 0;
+                        turned = true;
+                    } else if (c == 4 && dx == 0) {
+                        dx = 1;
+                        dy = 0;
+                        turned = true;
+                    }
+                }
+                c = poll_key();
+            }
+
+            int interval = speed_intervals[snake_speed] - score / 2;
+            if (interval < 3) {
+                interval = 3;
+            }
+
+            if (ticks - last_move >= (unsigned int)interval) {
+                last_move = ticks;
+                turned = false;
+
+                int new_x = snake_x[0] + dx;
+                int new_y = snake_y[0] + dy;
+
+                if (new_x < 0 || new_x >= SNAKE_W || new_y < 0 || new_y >= SNAKE_H) {
+                    alive = false;
+                } else {
+                    bool eat = (new_x == food_x && new_y == food_y);
+                    bool extend = eat && length < 399;
+                    int check = extend ? length : length - 1;
+                    for (int i = 0; i < check; i++) {
+                        if (snake_x[i] == new_x && snake_y[i] == new_y) {
+                            alive = false;
+                        }
+                    }
+                    if (alive) {
+                        if (extend) {
+                            length++;
+                        } else {
+                            snake_draw_cell(term, snake_x[length - 1], snake_y[length - 1], ' ', 0x00);
+                        }
+                        for (int i = length - 1; i > 0; i--) {
+                            snake_x[i] = snake_x[i - 1];
+                            snake_y[i] = snake_y[i - 1];
+                        }
+                        snake_x[0] = new_x;
+                        snake_y[0] = new_y;
+                        snake_draw_cell(term, snake_x[0], snake_y[0], 0xDB, head_color);
+                        snake_draw_cell(term, snake_x[1], snake_y[1], 0xDB, body_color);
+                        if (eat) {
+                            score++;
+                            beep(880, 5);
+                            snake_place_food(food_x, food_y, length);
+                            snake_draw_cell(term, food_x, food_y, 0x04, 0x0c);
+                            snake_show_score(term, score);
+                        }
+                    }
+                }
+            }
+            if (gfx_text_active) {
+                gfx_text_pump();
+            }
+            asm volatile ("hlt");
+        }
+
+        beep(130, 40);
+
+        if (score > snake_best) {
+            snake_best = score;
+        }
+
+        fill_rect(term, 10, 22, 5, 36, 0x4f);
+        print_at(term, 11, 31, "G A M E   O V E R", 0x4f);
+        print_at(term, 12, 27, "Score: ", 0x4f);
+        char score_text[16];
+        number_to_text(score, score_text);
+        print_at(term, 12, 34, score_text, 0x4f);
+        print_at(term, 12, 41, "Best: ", 0x4f);
+        char best_text[16];
+        number_to_text(snake_best, best_text);
+        print_at(term, 12, 47, best_text, 0x4f);
+        print_at(term, 13, 24, "Enter: again    Esc: menu", 0x4f);
+
+        while (true) {
+            char c = read_key();
+            if (c == 27) {
+                return;
+            }
+            if (c == '\n') {
+                break;
+            }
+        }
+    }
+}
+
+void run_snake(Terminal& term) {
+    while (true) {
+        if (!snake_menu(term)) {
+            return;
+        }
+        snake_play(term);
+    }
+}
+
+int pointer_row = -1;
+int pointer_col = -1;
+unsigned char pointer_saved = 0;
+
+void pointer_update(Terminal& term) {
+    int col = text_col();
+    int row = text_row();
+    if (row == pointer_row && col == pointer_col) {
+        return;
+    }
+    if (gfx_text_active) {
+        pointer_row = row;
+        pointer_col = col;
+        return;
+    }
+    if (pointer_row >= 0) {
+        int old_index = pointer_row * 80 + pointer_col;
+        term.screen[old_index] = (pointer_saved << 8) | (term.screen[old_index] & 0xFF);
+    }
+    int index = row * 80 + col;
+    unsigned short cell = term.screen[index];
+    pointer_saved = cell >> 8;
+    term.screen[index] = (0x4f << 8) | (cell & 0xFF);
+    pointer_row = row;
+    pointer_col = col;
+}
+
+bool prompt_name(Terminal& term, const char* label, char* out) {
+    int length = 0;
+    out[0] = 0;
+    while (true) {
+        fill_rect(term, 22, 0, 1, 80, 0x1f);
+        print_at(term, 22, 2, label, 0x1f);
+        int start = 2 + text_length(label);
+        print_at(term, 22, start, out, 0x1f);
+        put_at(term, 22, start + length, '_', 0x1f);
+        fill_rect(term, 23, 0, 1, 80, 0x00);
+        print_at(term, 23, 2, "Type a name (no spaces, up to 15 letters)   Enter: ok   Esc: cancel", 0x08);
+
+        char c = read_key();
+        if (c == 27) {
+            return false;
+        } else if (c == '\n') {
+            return length > 0;
+        } else if (c == '\b') {
+            if (length > 0) {
+                length--;
+                out[length] = 0;
+            }
+        } else if (c > 32 && c < 127 && length < 15) {
+            out[length] = c;
+            length++;
+            out[length] = 0;
+        }
+    }
+}
+
+bool prompt_text(Terminal& term, const char* label, char* out) {
+    int length = 0;
+    out[0] = 0;
+    while (true) {
+        fill_rect(term, 22, 0, 1, 80, 0x1f);
+        print_at(term, 22, 2, label, 0x1f);
+        int start = 2 + text_length(label);
+        print_at(term, 22, start, out, 0x1f);
+        put_at(term, 22, start + length, '_', 0x1f);
+        fill_rect(term, 23, 0, 1, 80, 0x00);
+        print_at(term, 23, 2, "Type up to 15 characters   Enter: ok   Esc: cancel", 0x08);
+
+        char c = read_key();
+        if (c == 27) {
+            return false;
+        } else if (c == '\n') {
+            return length > 0;
+        } else if (c == '\b') {
+            if (length > 0) {
+                length--;
+                out[length] = 0;
+            }
+        } else if (c >= 32 && c < 127 && length < 15) {
+            out[length] = c;
+            length++;
+            out[length] = 0;
+        }
+    }
+}
+
+bool confirm_box(Terminal& term, const char* message) {
+    fill_rect(term, 22, 0, 1, 80, 0x4f);
+    print_at(term, 22, 2, message, 0x4f);
+    while (true) {
+        char c = read_key();
+        if (c == 'y' || c == 'Y') {
+            return true;
+        }
+        if (c == 'n' || c == 'N' || c == 27 || c == '\n') {
+            return false;
+        }
+    }
+}
+
+void files_open(Terminal& term, int slot) {
+    char name[16];
+    copy_text(name, files[slot].name);
+    show_cursor(term);
+    run_edit(term, name);
+    hide_cursor();
+    if (disk_present) {
+        disk_save(term);
+    }
+}
+
+void run_files(Terminal& term) {
+    int selected = 0;
+    int focus_slot = -1;
+    const char* status = "";
+
+    while (true) {
+        int list[16];
+        int count = 0;
+        for (int i = 0; i < 16; i++) {
+            if (files[i].used) {
+                list[count] = i;
+                count++;
+            }
+        }
+        if (focus_slot != -1) {
+            for (int i = 0; i < count; i++) {
+                if (list[i] == focus_slot) {
+                    selected = i;
+                }
+            }
+            focus_slot = -1;
+        }
+        if (selected >= count) {
+            selected = count - 1;
+        }
+        if (selected < 0) {
+            selected = 0;
+        }
+
+        draw_app_screen(term, "Files", "Enter: open   N: new   R: rename   C: copy   D: delete   Esc: back");
+        hide_cursor();
+        pointer_row = -1;
+        pointer_col = -1;
+
+        print_at(term, 2, 4, "Name", 0x0b);
+        print_at(term, 2, 24, "Size", 0x0b);
+        if (count == 0) {
+            print_at(term, 4, 4, "No files yet. Press N to make one.", 0x0e);
+        }
+        for (int i = 0; i < count; i++) {
+            int row = 3 + i;
+            unsigned char color = (i == selected) ? 0x2f : 0x70;
+            fill_rect(term, row, 2, 1, 40, color);
+            print_at(term, row, 4, files[list[i]].name, color);
+            char size_text[16];
+            number_to_text(files[list[i]].size, size_text);
+            print_at(term, row, 24, size_text, color);
+            print_at(term, row, 25 + text_length(size_text), "bytes", color);
+        }
+        char count_text[16];
+        number_to_text(count, count_text);
+        print_at(term, 20, 4, "Files: ", 0x0b);
+        print_at(term, 20, 11, count_text, 0x0b);
+        print_at(term, 20, 11 + text_length(count_text), " of 16", 0x0b);
+        unsigned int total_size = 0;
+        for (int i = 0; i < count; i++) {
+            total_size = total_size + files[list[i]].size;
+        }
+        char total_text[16];
+        number_to_text(total_size, total_text);
+        print_at(term, 20, 30, "Total: ", 0x0b);
+        print_at(term, 20, 37, total_text, 0x0b);
+        print_at(term, 20, 37 + text_length(total_text), " bytes", 0x0b);
+        print_at(term, 21, 4, status, 0x0e);
+
+        mouse_moved = false;
+        mouse_clicked = false;
+        bool redraw = false;
+
+        while (!redraw) {
+            if (mouse_present) {
+                pointer_update(term);
+            }
+            mouse_listening = mouse_present;
+            char c = read_key();
+            mouse_listening = false;
+
+            if (c == 6) {
+                continue;
+            }
+            status = "";
+
+            if (c == 27) {
+                return;
+            } else if (c == 5) {
+                int col = text_col();
+                int index = text_row() - 3;
+                if (col >= 2 && col < 42 && index >= 0 && index < count) {
+                    if (index == selected) {
+                        files_open(term, list[selected]);
+                    } else {
+                        selected = index;
+                        beep(1000, 2);
+                    }
+                    redraw = true;
+                }
+            } else if (c == 1) {
+                if (selected > 0) {
+                    selected--;
+                    beep(1000, 2);
+                }
+                redraw = true;
+            } else if (c == 2) {
+                if (selected < count - 1) {
+                    selected++;
+                    beep(1000, 2);
+                }
+                redraw = true;
+            } else if (c == '\n') {
+                if (count > 0) {
+                    files_open(term, list[selected]);
+                    redraw = true;
+                }
+            } else if (c == 'n' || c == 'N') {
+                char name[16];
+                if (prompt_name(term, "New file name: ", name)) {
+                    if (!valid_name(name)) {
+                        status = "That name is not allowed.";
+                    } else if (find_file(name) != -1) {
+                        status = "A file with that name already exists.";
+                    } else {
+                        int slot = create_file(name);
+                        if (slot == -1) {
+                            status = "No free file slots (max 16).";
+                        } else {
+                            focus_slot = slot;
+                            status = "File created. Press Enter to write in it.";
+                            if (disk_present) {
+                                disk_save(term);
+                            }
+                        }
+                    }
+                }
+                redraw = true;
+            } else if (c == 'r' || c == 'R') {
+                if (count > 0) {
+                    int slot = list[selected];
+                    char name[16];
+                    if (prompt_name(term, "Rename to: ", name)) {
+                        if (find_file(name) != -1) {
+                            status = "A file with that name already exists.";
+                        } else {
+                            copy_text(files[slot].name, name);
+                            focus_slot = slot;
+                            status = "Renamed.";
+                            if (disk_present) {
+                                disk_save(term);
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
+            } else if (c == 'c' || c == 'C') {
+                if (count > 0) {
+                    int source = list[selected];
+                    char name[16];
+                    if (prompt_name(term, "Copy as: ", name)) {
+                        if (find_file(name) != -1) {
+                            status = "A file with that name already exists.";
+                        } else {
+                            int slot = create_file(name);
+                            if (slot == -1) {
+                                status = "No free file slots (max 16).";
+                            } else {
+                                unsigned int size = files[source].size;
+                                bool ok = true;
+                                if (size > 0) {
+                                    char* data = (char*)kmalloc(size + 1);
+                                    if (data == 0) {
+                                        ok = false;
+                                    } else {
+                                        for (unsigned int k = 0; k < size; k++) {
+                                            data[k] = files[source].data[k];
+                                        }
+                                        data[size] = 0;
+                                        files[slot].data = data;
+                                        files[slot].size = size;
+                                    }
+                                }
+                                if (ok) {
+                                    focus_slot = slot;
+                                    status = "Copied.";
+                                    if (disk_present) {
+                                        disk_save(term);
+                                    }
+                                } else {
+                                    files[slot].used = false;
+                                    status = "Out of memory.";
+                                }
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
+            } else if (c == 'd' || c == 'D') {
+                if (count > 0) {
+                    int slot = list[selected];
+                    char message[48];
+                    int m = 0;
+                    const char* prefix = "Delete ";
+                    while (prefix[m] != 0) {
+                        message[m] = prefix[m];
+                        m++;
+                    }
+                    int n = 0;
+                    while (files[slot].name[n] != 0) {
+                        message[m] = files[slot].name[n];
+                        m++;
+                        n++;
+                    }
+                    const char* suffix = "?  Y = yes, N = no";
+                    int s = 0;
+                    while (suffix[s] != 0) {
+                        message[m] = suffix[s];
+                        m++;
+                        s++;
+                    }
+                    message[m] = 0;
+
+                    if (confirm_box(term, message)) {
+                        if (files[slot].data != 0) {
+                            kfree(files[slot].data);
+                        }
+                        files[slot].data = 0;
+                        files[slot].size = 0;
+                        files[slot].used = false;
+                        status = "Deleted.";
+                        if (disk_present) {
+                            disk_save(term);
+                        }
+                    }
+                    redraw = true;
+                }
+            }
+        }
+    }
+}
+
+void run_settings(Terminal& term) {
+    int selected = 0;
+    while (true) {
+        draw_app_screen(term, "Settings", "Up/Down: choose   Left/Right: change   Enter: select   Esc: back");
+        hide_cursor();
+        print_at(term, 3, 33, "S E T T I N G S", 0x0e);
+
+        for (int i = 0; i < 5; i++) {
+            unsigned char color = (i == selected) ? 0x2f : 0x70;
+            int row = 6 + i * 2;
+            fill_rect(term, row, 16, 1, 48, color);
+
+            if (i == 0) {
+                print_at(term, row, 19, "Theme", color);
+                print_at(term, row, 34, "<", color);
+                print_at(term, row, 36, theme_names[theme], color);
+                print_at(term, row, 46, ">", color);
+                for (int k = 50; k < 54; k++) {
+                    put_at(term, row, k, ' ', theme_title[theme]);
+                }
+            } else if (i == 1) {
+                print_at(term, row, 19, "OS name", color);
+                print_at(term, row, 36, os_name, color);
+                print_at(term, row, 55, "[edit]", color);
+            } else if (i == 2) {
+                print_at(term, row, 19, "Sound", color);
+                print_at(term, row, 34, "<", color);
+                print_at(term, row, 36, sound_enabled ? "On" : "Off", color);
+                print_at(term, row, 46, ">", color);
+            } else if (i == 3) {
+                print_at(term, row, 19, "Pointer speed", color);
+                print_at(term, row, 34, "<", color);
+                print_at(term, row, 36, speed_label[pointer_speed], color);
+                print_at(term, row, 46, ">", color);
+            } else {
+                print_at(term, row, 19, "Back to desktop", color);
+            }
+        }
+
+        if (disk_present) {
+            print_at(term, 18, 16, "Settings are saved automatically to the data disk.", 0x0b);
+        } else {
+            print_at(term, 18, 16, "No data disk: settings will not be remembered.", 0x0e);
+        }
+
+        char c = read_key();
+        if (c == 27) {
+            return;
+        } else if (c == 1) {
+            if (selected > 0) {
+                selected--;
+                beep(1000, 2);
+            }
+        } else if (c == 2) {
+            if (selected < 4) {
+                selected++;
+                beep(1000, 2);
+            }
+        } else if (c == 3) {
+            if (selected == 0 || selected == 2 || selected == 3) {
+                settings_adjust(selected, -1);
+            }
+        } else if (c == 4) {
+            if (selected == 0 || selected == 2 || selected == 3) {
+                settings_adjust(selected, 1);
+            }
+        } else if (c == '\n') {
+            if (selected == 1) {
+                char name[16];
+                if (prompt_text(term, "OS name: ", name)) {
+                    copy_text(os_name, name);
+                    if (disk_present) {
+                        settings_save();
+                    }
+                    beep(900, 2);
+                }
+            } else if (selected == 4) {
+                return;
+            } else {
+                settings_adjust(selected, 1);
+            }
+        }
+    }
+}
+
+int icon_at(int col, int row) {
+    if (col < 0 || col > 10) {
+        return -1;
+    }
+    for (int i = 0; i < NUM_APPS; i++) {
+        int top = i * 4;
+        if (row >= top && row <= top + 2) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void open_app(Terminal& term, int app) {
+    if (gfx_ok) {
+        gfx_text_begin(app_names[app]);
+    }
+    clock_row = 0;
+    beep(1400, 4);
+    if (app == 0) {
+        run_notes(term);
+    } else if (app == 1) {
+        run_files(term);
+    } else if (app == 2) {
+        run_calculator(term);
+    } else if (app == 3) {
+        run_shell(term);
+    } else if (app == 4) {
+        run_snake(term);
+    } else {
+        run_settings(term);
+    }
+    if (gfx_ok) {
+        gfx_text_end();
+    }
+}
+
+void run_desktop(Terminal& term) {
+    int selected = 0;
+    bool menu_open = false;
+    int menu_sel = 0;
+    unsigned int last_click_tick = 0;
+    int last_click_icon = -1;
+    int grab_row = 0;
+    int grab_col = 0;
+    while (true) {
+        hide_cursor();
+        pointer_row = -1;
+        pointer_col = -1;
+        clock_row = 24;
+        draw_desktop(term, selected, menu_open, menu_sel);
+        mouse_moved = false;
+        mouse_clicked = false;
+        bool redraw = false;
+
+        while (!redraw) {
+            if (mouse_present) {
+                pointer_update(term);
+            }
+            mouse_listening = mouse_present;
+            wake_on_second = wins[1].open;
+            char c = read_key();
+            wake_on_second = false;
+            mouse_listening = false;
+
+            int front = front_window();
+            int action = -1;
+
+            if (c == 7) {
+                redraw = true;
+            } else if (c == 6) {
+                if (drag_win != -1) {
+                    int new_row = text_row() - grab_row;
+                    int new_col = text_col() - grab_col;
+                    int max_row = 23 - wins[drag_win].h;
+                    int max_col = 79 - wins[drag_win].w;
+                    if (new_row < 1) {
+                        new_row = 1;
+                    }
+                    if (new_row > max_row) {
+                        new_row = max_row;
+                    }
+                    if (new_col < 0) {
+                        new_col = 0;
+                    }
+                    if (new_col > max_col) {
+                        new_col = max_col;
+                    }
+                    if (new_row != wins[drag_win].row || new_col != wins[drag_win].col) {
+                        wins[drag_win].row = new_row;
+                        wins[drag_win].col = new_col;
+                        redraw = true;
+                    }
+                } else if (menu_open) {
+                    int item = menu_item_at(text_col(), text_row());
+                    if (item != -1 && item != menu_sel) {
+                        menu_sel = item;
+                        redraw = true;
+                    }
+                }
+            } else if (c == 5) {
+                int col = text_col();
+                int row = text_row();
+                if (drag_win != -1) {
+                    drag_win = -1;
+                    beep(800, 2);
+                    redraw = true;
+                } else if (row >= 23) {
+                    if (col <= 16) {
+                        menu_open = !menu_open;
+                        menu_sel = 0;
+                        beep(1000, 2);
+                    } else {
+                        menu_open = false;
+                        int tab = taskbar_window_at(col);
+                        if (tab != -1) {
+                            bring_to_front(tab);
+                            beep(1000, 2);
+                        }
+                    }
+                    redraw = true;
+                } else if (menu_open) {
+                    int item = menu_item_at(col, row);
+                    menu_open = false;
+                    redraw = true;
+                    if (item != -1) {
+                        action = item;
+                    }
+                } else {
+                    int hit = window_at(col, row);
+                    if (hit != -1) {
+                        bring_to_front(hit);
+                        redraw = true;
+                        if (row == wins[hit].row) {
+                            if (col >= wins[hit].col + wins[hit].w - 5 && col <= wins[hit].col + wins[hit].w - 3) {
+                                wins[hit].open = false;
+                                beep(700, 2);
+                            } else {
+                                drag_win = hit;
+                                grab_row = row - wins[hit].row;
+                                grab_col = col - wins[hit].col;
+                                beep(900, 2);
+                            }
+                        } else if (hit == 0) {
+                            char key = calc_button_at(col, row, wins[0].col, wins[0].row);
+                            if (key != 0) {
+                                calc_press(key);
+                                beep(1200, 1);
+                            }
+                        }
+                    } else {
+                        int icon = icon_at(col, row);
+                        if (icon != -1) {
+                            if (icon == last_click_icon && ticks - last_click_tick < 50) {
+                                last_click_icon = -1;
+                                action = icon;
+                            } else {
+                                selected = icon;
+                                last_click_icon = icon;
+                                last_click_tick = ticks;
+                                beep(1000, 2);
+                            }
+                            redraw = true;
+                        }
+                    }
+                }
+            } else if (menu_open) {
+                if (c == 27 || c == 's' || c == 'S') {
+                    menu_open = false;
+                    redraw = true;
+                } else if (c == 1 || c == 3) {
+                    menu_sel = (menu_sel + 8) % 9;
+                    beep(1000, 2);
+                    redraw = true;
+                } else if (c == 2 || c == 4) {
+                    menu_sel = (menu_sel + 1) % 9;
+                    beep(1000, 2);
+                    redraw = true;
+                } else if (c == '\n') {
+                    menu_open = false;
+                    action = menu_sel;
+                    redraw = true;
+                }
+            } else if (drag_win != -1 && c == 27) {
+                drag_win = -1;
+                redraw = true;
+            } else if (front != -1 && c == 27) {
+                wins[front].open = false;
+                beep(700, 2);
+                redraw = true;
+            } else if (front != -1 && c == '\t') {
+                for (int k = 0; k < 2; k++) {
+                    if (wins[win_order[k]].open) {
+                        bring_to_front(win_order[k]);
+                        break;
+                    }
+                }
+                beep(1000, 2);
+                redraw = true;
+            } else if (front != -1 && c >= 1 && c <= 4) {
+                int new_row = wins[front].row;
+                int new_col = wins[front].col;
+                if (c == 1) {
+                    new_row--;
+                } else if (c == 2) {
+                    new_row++;
+                } else if (c == 3) {
+                    new_col = new_col - 2;
+                } else {
+                    new_col = new_col + 2;
+                }
+                if (new_row < 1) {
+                    new_row = 1;
+                }
+                if (new_row > 23 - wins[front].h) {
+                    new_row = 23 - wins[front].h;
+                }
+                if (new_col < 0) {
+                    new_col = 0;
+                }
+                if (new_col > 79 - wins[front].w) {
+                    new_col = 79 - wins[front].w;
+                }
+                wins[front].row = new_row;
+                wins[front].col = new_col;
+                redraw = true;
+            } else if (front == 0 && is_calc_key(c)) {
+                calc_press(c);
+                redraw = true;
+            } else if (c == 's' || c == 'S' || c == '\t') {
+                menu_open = true;
+                menu_sel = 0;
+                beep(1000, 2);
+                redraw = true;
+            } else if (c == 'r' || c == 'R') {
+                restart_system(term);
+            } else if (c == 1 || c == 3) {
+                selected = (selected + NUM_APPS - 1) % NUM_APPS;
+                beep(1000, 2);
+                redraw = true;
+            } else if (c == 2 || c == 4) {
+                selected = (selected + 1) % NUM_APPS;
+                beep(1000, 2);
+                redraw = true;
+            } else if (c == '\n') {
+                action = selected;
+                redraw = true;
+            }
+
+            if (action != -1) {
+                if (action == 2) {
+                    open_window(0);
+                    beep(1400, 4);
+                } else if (action == 6) {
+                    open_window(1);
+                    beep(1400, 4);
+                } else if (action <= 5) {
+                    selected = action;
+                    open_app(term, action);
+                } else if (action == 7) {
+                    restart_system(term);
+                } else {
+                    shut_down(term);
+                }
+                redraw = true;
+            }
+        }
+    }
+}
+
+const char* logo_rows[5] = {
+    "#   #   #####   #####",
+    " # #      #     #",
+    "  #       #     ####",
+    " # #      #     #",
+    "#   #   #####   #####"
+};
+
+void draw_logo(Terminal& term, unsigned char color) {
+    for (int r = 0; r < 5; r++) {
+        for (int c = 0; logo_rows[r][c] != 0; c++) {
+            if (logo_rows[r][c] == '#') {
+                put_at(term, 6 + r, 29 + c, 0xDB, color);
+            }
+        }
+    }
+}
+
+bool boot_wait(unsigned int hundredths) {
+    unsigned int start = ticks;
+    while (ticks - start < hundredths) {
+        if (key_head != key_tail) {
+            return true;
+        }
+        if (gfx_text_active) {
+            gfx_text_pump();
+        }
+        asm volatile ("hlt");
+    }
+    return false;
+}
+
+void draw_status(Terminal& term, const char* text) {
+    fill_rect(term, 18, 0, 1, 80, 0x00);
+    print_at(term, 18, (80 - text_length(text)) / 2, text, 0x07);
+}
+
+void run_boot_animation(Terminal& term) {
+    hide_cursor();
+    fill_rect(term, 0, 0, 25, 80, 0x00);
+    bool skip = false;
+
+    unsigned char fade[4] = {0x08, 0x07, 0x0f, 0x0b};
+    for (int i = 0; i < 4; i++) {
+        draw_logo(term, fade[i]);
+        if (!skip) {
+            skip = boot_wait(25);
+        }
+    }
+
+    for (int i = 0; i < 21; i++) {
+        put_at(term, 11, 29 + i, 0xCD, 0x0b);
+    }
+
+    const char* tagline = "Built from scratch in C++ and assembly";
+    print_at(term, 13, (80 - text_length(tagline)) / 2, tagline, 0x08);
+
+    print_at(term, 16, 19, "[", 0x07);
+    print_at(term, 16, 60, "]", 0x07);
+    for (int i = 0; i < 40; i++) {
+        put_at(term, 16, 20 + i, 0xB0, 0x08);
+    }
+
+    for (int i = 0; i < 40; i++) {
+        if (i == 0) {
+            draw_status(term, "Checking for a data disk...");
+            disk_init();
+        } else if (i == 14) {
+            draw_status(term, "Loading your files...");
+            disk_load();
+            settings_load();
+        } else if (i == 30) {
+            draw_status(term, "Starting the desktop...");
+        }
+        put_at(term, 16, 20 + i, 0xDB, 0x0a);
+        if (!skip) {
+            skip = boot_wait(4);
+        }
+    }
+
+    if (!skip) {
+        draw_status(term, "Welcome to XIE!");
+        beep(523, 10);
+        skip = boot_wait(12);
+        if (!skip) {
+            beep(659, 10);
+            skip = boot_wait(12);
+        }
+        if (!skip) {
+            beep(784, 25);
+            boot_wait(40);
+        }
+    }
+
+    asm volatile ("cli");
+    key_tail = key_head;
+    asm volatile ("sti");
+}
+
+extern "C" void kmain() {
+    inb(0x3DA);
+    outb(0x3C0, 0x30);
+    outb(0x3C0, inb(0x3C1) & 0xF7);
+    gfx_init();
+    text_setup();
+    Terminal term;
+    term.init();
+    g_term = &term;
+    shift_held = false;
+    extended = false;
+    init_heap();
+    init_files();
+    init_tasks();
+    init_interrupts();
+    if (gfx_ok) {
+        gfx_cursor_show(true);
+        gdlg_boot_splash();
+        gdlg_logon();
+        gfx_shell_main(term);
+    } else {
+        run_boot_animation(term);
+        run_desktop(term);
+    }
+}
