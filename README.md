@@ -53,6 +53,16 @@ capture the mouse, and press Ctrl+Alt+G to release it.
 | 1        | Settings (theme, OS name, sound, pointer speed) |
 | 2 and up | File data, 32 sectors (16 KB) per file          |
 
+## Screenshots
+
+![Boot](screenshots/boot.png)
+![Desktop](screenshots/desktop.png)
+![Files](screenshots/files.png)
+![Editor](screenshots/editor.png)
+![Settings](screenshots/settings.png)
+![Terminal](screenshots/terminal.png)
+![Snake](screenshots/snake.png)
+
 ## Project files
 
 - boot.asm: bootloader
