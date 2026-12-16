@@ -2,6 +2,9 @@
 #ifndef GFX_H
 #define GFX_H
 
+#define GFX_W 1024   // screen width in pixels
+#define GFX_HT 768   // screen height in pixels
+
 // ---- state (defined in gfx.cpp) ----
 extern bool gfx_ok;            // true once pixel mode is on (QEMU Bochs/VBE "BGA" 800x600x32). false = text mode fallback
 extern int gfx_w, gfx_h;       // 800, 600
@@ -65,5 +68,17 @@ void gfx_flip_rect(int x, int y, int w, int h);
 void gfx_cursor_set(int x, int y);                                     // move the mouse arrow (cheap: restores old pixels from back buffer, draws arrow on screen only)
 void gfx_cursor_show(bool on);
 void gfx_text_font_ready();                                            // (internal) no-op for others
+
+// ---- Vista additions (alpha blending, glossy icons, wallpaper) ----
+// a = opacity 0..256 (256 = solid). All of these respect the clip like the other drawing calls.
+void gfx_blend(int x, int y, int w, int h, unsigned int c, int a);                       // tint a rectangle (like frosted glass)
+// gradient top c0 -> bottom c1, blended with opacity a0 (top) -> a1 (bottom); top_r / bot_r = corner rounding (0..5 px)
+void gfx_blend_gv(int x, int y, int w, int h, unsigned int c0, unsigned int c1, int a0, int a1, int top_r, int bot_r);
+// palette picture with alpha: pal = 256 entries of 0xAARRGGBB, px = w*h palette indexes
+void gfx_icon(int x, int y, const unsigned int* pal, const unsigned char* px, int w, int h);
+void gfx_wallpaper_make();                                // renders the aurora wallpaper once (call at start-up)
+void gfx_wallpaper_blit(int x, int y, int w, int h);      // copies a part of it to the back buffer
+void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s);   // glyph made of s*s pixel blocks
+void gfx_text_glow(int x, int y, const char* s, unsigned int fg);   // text with a soft dark outline (readable on glass)
 
 #endif

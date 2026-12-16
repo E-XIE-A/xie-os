@@ -7,6 +7,9 @@ enum { GA_CALC = 0, GA_SYSINFO = 1, GA_PAINT = 2, GA_MINES = 3,
        GA_COUNT = 9 };
 
 struct GWin;
+struct VIcon;
+const VIcon* gwin_icon(int app);
+const char* gwin_title(int app);   // window title of an app   // the glossy Vista icon of an app (gfx_win.cpp)
 struct GApp {
     const char* title;
     const unsigned char* icon16;   // 16x16 palette16 sprite (may be 0)

@@ -24,12 +24,12 @@ done
 ld -m elf_i386 -Ttext 0x10000 -e 0x10000 --oformat binary kernel_entry.o kernel.o $OBJS -o kernel.bin
 
 KERNEL_SIZE=$(stat -c%s kernel.bin)
-echo "kernel.bin is $KERNEL_SIZE bytes (limit 131072)"
-if [ "$KERNEL_SIZE" -gt 131072 ]; then
+echo "kernel.bin is $KERNEL_SIZE bytes (limit 196608)"
+if [ "$KERNEL_SIZE" -gt 196608 ]; then
     echo "ERROR: kernel.bin is too big"
     exit 1
 fi
-truncate -s 131072 kernel.bin
+truncate -s 196608 kernel.bin
 
 nasm -f elf32 prog_entry.asm -o prog_entry.o
 : > programs.bin
@@ -46,6 +46,6 @@ for name in hello countdown guess; do
 done
 
 cat boot.bin kernel.bin programs.bin > os.img
-truncate -s 150528 os.img
+truncate -s 213504 os.img
 
 [ -f disk.img ] || truncate -s 1M disk.img

@@ -20,7 +20,7 @@ void disk_init();
 void disk_load();
 void settings_load();
 
-char gdlg_user[16] = "Aaron";
+char gdlg_user[16] = "AIE";
 
 // ======================= helpers =======================
 
@@ -84,7 +84,7 @@ static void sleep_tick() { asm volatile ("hlt"); }
 
 // ======================= shutdown dialog =======================
 
-static unsigned int saved_px[352 * 192];
+static unsigned int* const saved_px = (unsigned int*)0x2800000;   // high RAM: the kernel BSS must stay below 0xA0000 (the VGA window overlaps RAM there)
 
 static const char* const choice_name[2] = {"Shut down", "Restart"};
 static const char* const choice_desc[2][3] = {
@@ -282,94 +282,4 @@ void gdlg_boot_splash() {
     asm volatile ("sti");
 }
 
-// ======================= log on =======================
-
-static char lo_pass[16];
-
-static void lo_draw(int x, int y, int focus, int pressed) {
-    gfx_gradient_v(0, 0, gfx_w, gfx_h, C_DESKTOP, 0x1E4A80);
-    draw_window(x, y, 380, 210, "Log On to XIE");
-    gfx_gradient_h(x + 3, y + 24, 374, 56, 0x0A246A, C_DESKTOP);
-    big_xie(x + 20, y + 36, 4, C_WHITE);
-    gfx_text(x + 130, y + 40, "Welcome to XIE", C_WHITE, -1);
-    gfx_text(x + 130, y + 58, "Press Enter to log on", 0xC0D8F0, -1);
-    gfx_text(x + 30, y + 100, "User name:", C_TEXT, -1);
-    gfx_text(x + 30, y + 132, "Password:", C_TEXT, -1);
-    for (int f = 0; f < 2; f++) {
-        int ty = y + 96 + f * 32;
-        gfx_fill(x + 130, ty, 210, 24, C_WHITE);
-        gfx_bevel(x + 130, ty, 210, 24, GFX_SUNKEN);
-        const char* s = (f == 0) ? gdlg_user : lo_pass;
-        int n = slen(s);
-        for (int i = 0; i < n; i++) gfx_char(x + 135 + i * 8, ty + 4, f == 0 ? (unsigned char)s[i] : (unsigned char)'*', C_TEXT, -1);
-        if (focus == f) gfx_vline(x + 135 + n * 8, ty + 4, 16, C_TEXT);
-    }
-    draw_button(x + 90, y + 172, 80, 24, "OK", pressed == 1, false);
-    draw_button(x + 180, y + 172, 110, 24, "Shut Down...", pressed == 2, false);
-}
-
-void gdlg_logon() {
-    bool old_listen = mouse_listening;
-    mouse_listening = true;
-    gfx_noclip();
-    int x = (gfx_w - 380) / 2, y = (gfx_h - 210) / 2;
-    int focus = 0;
-    gfx_cursor_show(true);
-    lo_draw(x, y, focus, 0);
-    gfx_flip();
-    gfx_cursor_set(mouse_x, mouse_y);
-    bool done = false;
-    unsigned int last_mouse = 0;
-    while (!done) {
-        char c = read_key();
-        if (c == 6) { last_mouse = ticks; gfx_cursor_set(mouse_x, mouse_y); continue; }
-        if (c == 20) continue;   // 20 = mouse-release event
-        bool redraw = false;
-        bool shut = false;
-        if (c == '\n') done = true;
-        else if (c == '\t') { focus = 1 - focus; redraw = true; }
-        else if (c == '\b') {
-            char* s = focus == 0 ? gdlg_user : lo_pass;
-            int n = slen(s);
-            if (n > 0) { s[n - 1] = 0; redraw = true; }
-        } else if (c >= 32 && c < 127) {
-            char* s = focus == 0 ? gdlg_user : lo_pass;
-            int n = slen(s);
-            if (n < 15) { s[n] = c; s[n + 1] = 0; redraw = true; }
-        } else if (c == 5) {
-            int mx = mouse_x, my = mouse_y;
-            int hit = 0;
-            if (inside(mx, my, x + 90, y + 172, 80, 24)) hit = 1;
-            else if (inside(mx, my, x + 180, y + 172, 110, 24)) hit = 2;
-            else if (inside(mx, my, x + 130, y + 96, 210, 24)) { focus = 0; redraw = true; }
-            else if (inside(mx, my, x + 130, y + 128, 210, 24)) { focus = 1; redraw = true; }
-            if (hit) {
-                int pressed = hit;
-                lo_draw(x, y, focus, pressed); gfx_flip();
-                while (mouse_prev_left) {
-                    bool over = hit == 1 ? inside(mouse_x, mouse_y, x + 90, y + 172, 80, 24)
-                                         : inside(mouse_x, mouse_y, x + 180, y + 172, 110, 24);
-                    int np = over ? hit : 0;
-                    if (np != pressed) { pressed = np; lo_draw(x, y, focus, pressed); gfx_flip(); }
-                    gfx_cursor_set(mouse_x, mouse_y);
-                    sleep_tick();
-                }
-                if (pressed == 1) done = true;
-                else if (pressed == 2) shut = true;
-                else redraw = true;
-                mouse_moved = false;
-                last_mouse = ticks;
-            }
-        }
-        if (shut) {
-            int r = gdlg_shutdown(0);
-            if (r == 0) gdlg_shutdown_screen();
-            else if (r == 1) gdlg_restart_screen();
-            redraw = true;
-        }
-        if (redraw && !done) { lo_draw(x, y, focus, 0); gfx_flip(); gfx_cursor_set(mouse_x, mouse_y); }
-    }
-    if (gdlg_user[0] == 0) { gdlg_user[0] = 'U'; gdlg_user[1] = 's'; gdlg_user[2] = 'e'; gdlg_user[3] = 'r'; gdlg_user[4] = 0; }
-    beep(784, 8);
-    mouse_listening = old_listen;
-}
+// (the log-on screen with profiles lives in gfx_logon.cpp)

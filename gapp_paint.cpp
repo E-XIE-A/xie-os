@@ -34,7 +34,7 @@ static const unsigned int pal28[28] = {
 };
 
 // ---------- state (static globals, one Paint window at a time) ----------
-static unsigned char canvas[CW * CH];   // palette indices 0..27, 15 = white
+static unsigned char* const canvas = (unsigned char*)0x2880000;   // palette indices 0..27, 15 = white. Lives in high RAM: the kernel BSS must stay below 0xA0000 (VGA window)
 static int stack_buf[STACK_MAX];        // explicit stack for flood fill (packed y*CW+x)
 static bool inited = false;
 static int tool = T_PENCIL;

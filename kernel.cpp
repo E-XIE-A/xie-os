@@ -1732,7 +1732,7 @@ void run_program(Terminal& term, const char* name) {
         return;
     }
 
-    unsigned char* source = (unsigned char*)(0x30000 + slot * 2048);
+    unsigned char* source = (unsigned char*)(0x3E0000 + slot * 2048);
     unsigned char* target = (unsigned char*)0x400000;
     for (int i = 0; i < 2048; i++) {
         target[i] = source[i];

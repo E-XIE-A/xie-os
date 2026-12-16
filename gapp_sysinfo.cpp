@@ -67,7 +67,7 @@ static void sys_draw(GWin* w, int cx, int cy) {
     // Computer
     group(cx + 8, cy + 58, 314, 74, "Computer");
     row(cx, cy + 80, "System:", os_name);
-    row(cx, cy + 96, "Display:", "800 x 600, 32-bit colour");
+    row(cx, cy + 96, "Display:", "1024 x 768, 32-bit colour");
     unsigned int secs = ticks / 100;
     int n = 0;
     unsigned int h = secs / 3600, m = (secs / 60) % 60, s = secs % 60;

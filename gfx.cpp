@@ -5,7 +5,7 @@ extern volatile int mouse_max_x;
 extern volatile int mouse_max_y;
 
 bool gfx_ok = false;
-int gfx_w = 800, gfx_h = 600;
+int gfx_w = GFX_W, gfx_h = GFX_HT;
 
 const unsigned int gfx_pal16[16] = {
     0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xC0C0C0,
@@ -56,9 +56,9 @@ static unsigned int* gfxi_back = (unsigned int*)0x2100000;
 static volatile unsigned int* gfxi_lfb = 0;
 static unsigned char gfxi_font[4096];
 static bool gfxi_font_ok = false;
-static int gcx0 = 0, gcy0 = 0, gcx1 = 800, gcy1 = 600;   // current clip, x1/y1 exclusive
-static int gbx0 = 0, gby0 = 0, gbx1 = 800, gby1 = 600;   // base clip (see "clip" section)
-static int gfxi_cx = 400, gfxi_cy = 300;
+static int gcx0 = 0, gcy0 = 0, gcx1 = GFX_W, gcy1 = GFX_HT;   // current clip, x1/y1 exclusive
+static int gbx0 = 0, gby0 = 0, gbx1 = GFX_W, gby1 = GFX_HT;   // base clip (see "clip" section)
+static int gfxi_cx = GFX_W / 2, gfxi_cy = GFX_HT / 2;
 static bool gfxi_cshow = false;
 
 void gfx_text_font_ready() {}
@@ -175,18 +175,18 @@ bool gfx_init() {
     gfxi_read_font();
     gfxi_enable_sse();
     bga_write(4, 0);
-    bga_write(1, 800);
-    bga_write(2, 600);
+    bga_write(1, GFX_W);
+    bga_write(2, GFX_HT);
     bga_write(3, 32);
     bga_write(4, 0x41);
     gfxi_lfb = (volatile unsigned int*)base;
-    gfx_w = 800; gfx_h = 600;
-    mouse_max_x = 799; mouse_max_y = 599;
-    gcx0 = 0; gcy0 = 0; gcx1 = 800; gcy1 = 600;
-    gbx0 = 0; gby0 = 0; gbx1 = 800; gby1 = 600;
+    gfx_w = GFX_W; gfx_h = GFX_HT;
+    mouse_max_x = GFX_W - 1; mouse_max_y = GFX_HT - 1;
+    gcx0 = 0; gcy0 = 0; gcx1 = GFX_W; gcy1 = GFX_HT;
+    gbx0 = 0; gby0 = 0; gbx1 = GFX_W; gby1 = GFX_HT;
     gfxi_build_cursor();
     unsigned int* b = gfxi_back;
-    unsigned int n = 800 * 600;
+    unsigned int n = GFX_W * GFX_HT;
     asm volatile ("rep stosl" : "+D"(b), "+c"(n) : "a"(0) : "memory");
     gfx_ok = true;
     return true;
@@ -210,13 +210,13 @@ static void gfxi_set_clip(int x, int y, int w, int h) {
 void gfx_clip(int x, int y, int w, int h) { gfxi_set_clip(x, y, w, h); }
 void gfx_noclip() { gcx0 = gbx0; gcy0 = gby0; gcx1 = gbx1; gcy1 = gby1; }
 void gfx_set_base_clip(int x, int y, int w, int h) {
-    gbx0 = 0; gby0 = 0; gbx1 = 800; gby1 = 600;      // clamp against the real screen first
+    gbx0 = 0; gby0 = 0; gbx1 = GFX_W; gby1 = GFX_HT;      // clamp against the real screen first
     gfxi_set_clip(x, y, w, h);
     gbx0 = gcx0; gby0 = gcy0; gbx1 = gcx1; gby1 = gcy1;
 }
 void gfx_reset_base_clip() {
-    gbx0 = 0; gby0 = 0; gbx1 = 800; gby1 = 600;
-    gcx0 = 0; gcy0 = 0; gcx1 = 800; gcy1 = 600;
+    gbx0 = 0; gby0 = 0; gbx1 = GFX_W; gby1 = GFX_HT;
+    gcx0 = 0; gcy0 = 0; gcx1 = GFX_W; gcy1 = GFX_HT;
 }
 void gfx_get_base_clip(int* x, int* y, int* w, int* h) {
     *x = gbx0; *y = gby0; *w = gbx1 - gbx0; *h = gby1 - gby0;
@@ -233,24 +233,24 @@ void gfx_fill(int x, int y, int w, int h, unsigned int c) {
     if (y1 > gcy1) y1 = gcy1;
     if (x >= x1 || y >= y1) return;
     unsigned int n = x1 - x;
-    unsigned int* d = gfxi_back + y * 800 + x;
+    unsigned int* d = gfxi_back + y * GFX_W + x;
     if (n <= 3) {                                   // very narrow (vertical lines): a plain loop beats the rep setup cost
-        for (int j = y; j < y1; j++, d += 800) {
+        for (int j = y; j < y1; j++, d += GFX_W) {
             d[0] = c;
             if (n > 1) d[1] = c;
             if (n > 2) d[2] = c;
         }
         return;
     }
-    for (int j = y; j < y1; j++, d += 800) gfxi_span(d, n, c);
+    for (int j = y; j < y1; j++, d += GFX_W) gfxi_span(d, n, c);
 }
 void gfx_pixel(int x, int y, unsigned int c) {
     if (x < gcx0 || x >= gcx1 || y < gcy0 || y >= gcy1) return;
-    gfxi_back[y * 800 + x] = c;
+    gfxi_back[y * GFX_W + x] = c;
 }
 unsigned int gfx_getpixel(int x, int y) {
-    if (x < 0 || x >= 800 || y < 0 || y >= 600) return 0;
-    return gfxi_back[y * 800 + x];
+    if (x < 0 || x >= GFX_W || y < 0 || y >= GFX_HT) return 0;
+    return gfxi_back[y * GFX_W + x];
 }
 void gfx_hline(int x, int y, int w, unsigned int c) { gfx_fill(x, y, w, 1, c); }
 void gfx_vline(int x, int y, int h, unsigned int c) { gfx_fill(x, y, 1, h, c); }
@@ -302,7 +302,7 @@ unsigned int gfx_mix(unsigned int a, unsigned int b, int t) {
 }
 // Horizontal gradient: the colour only depends on the column, so we work it out ONCE per column into a one-row
 // buffer and then copy that row down every line (rep movsl) instead of mixing colours for every pixel.
-static unsigned int gfxi_rowbuf[800];
+static unsigned int gfxi_rowbuf[GFX_W];
 void gfx_gradient_h(int x, int y, int w, int h, unsigned int c0, unsigned int c1) {
     if (w <= 0 || h <= 0) return;
     int i0 = gcx0 - x; if (i0 < 0) i0 = 0;               // first visible column (clip hoisted out of the loops)
@@ -313,8 +313,8 @@ void gfx_gradient_h(int x, int y, int w, int h, unsigned int c0, unsigned int c1
     for (int i = i0; i < i1; i++)
         gfxi_rowbuf[i - i0] = gfx_mix(c0, c1, w > 1 ? i * 256 / (w - 1) : 0);
     unsigned int n = i1 - i0;
-    unsigned int* d = gfxi_back + (y + j0) * 800 + (x + i0);
-    for (int j = j0; j < j1; j++, d += 800) {
+    unsigned int* d = gfxi_back + (y + j0) * GFX_W + (x + i0);
+    for (int j = j0; j < j1; j++, d += GFX_W) {
         gfxi_copy_words(d, gfxi_rowbuf, n);
     }
 }
@@ -334,11 +334,11 @@ void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
     const unsigned char* g = gfxi_font + ch * 16;
     int r0 = gcy0 - y; if (r0 < 0) r0 = 0;
     int r1 = gcy1 - y; if (r1 > 16) r1 = 16;
-    unsigned int* row = gfxi_back + (y + r0) * 800 + x;
+    unsigned int* row = gfxi_back + (y + r0) * GFX_W + x;
     if (x >= gcx0 && x + 8 <= gcx1) {                    // whole width visible
         if (bg >= 0) {
             unsigned int b = (unsigned int)bg;
-            for (int r = r0; r < r1; r++, row += 800) {
+            for (int r = r0; r < r1; r++, row += GFX_W) {
                 unsigned int bits = g[r];
                 row[0] = (bits & 0x80) ? fg : b;
                 row[1] = (bits & 0x40) ? fg : b;
@@ -350,7 +350,7 @@ void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
                 row[7] = (bits & 0x01) ? fg : b;
             }
         } else {
-            for (int r = r0; r < r1; r++, row += 800) {
+            for (int r = r0; r < r1; r++, row += GFX_W) {
                 unsigned int bits = g[r];
                 if (!bits) continue;                        // empty glyph row (most rows of a space, the gaps in letters)
                 if (bits & 0x80) row[0] = fg;
@@ -366,7 +366,7 @@ void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
         return;
     }
     // slow path: glyph is cut by the left or right clip edge
-    for (int r = r0; r < r1; r++, row += 800) {
+    for (int r = r0; r < r1; r++, row += GFX_W) {
         unsigned int bits = g[r];
         for (int b = 0; b < 8; b++) {
             int px = x + b;
@@ -404,7 +404,7 @@ void gfx_sprite(int x, int y, const unsigned char* px, int w, int h) {
     if (i0 >= i1 || j0 >= j1) return;
     for (int j = j0; j < j1; j++) {
         const unsigned char* s = px + j * w;
-        unsigned int* d = gfxi_back + (y + j) * 800 + x;
+        unsigned int* d = gfxi_back + (y + j) * GFX_W + x;
         for (int i = i0; i < i1; i++) {
             unsigned char v = s[i];
             if (v != GFX_TRANSP) d[i] = gfx_pal16[v & 15];
@@ -453,28 +453,28 @@ static void gfxi_copy_rect(int x, int y, int w, int h) {
     int x1 = x + w, y1 = y + h;
     if (x < 0) x = 0;
     if (y < 0) y = 0;
-    if (x1 > 800) x1 = 800;
-    if (y1 > 600) y1 = 600;
+    if (x1 > GFX_W) x1 = GFX_W;
+    if (y1 > GFX_HT) y1 = GFX_HT;
     if (x >= x1 || y >= y1) return;
-    if (x == 0 && x1 == 800) {
-        const unsigned int* s = gfxi_back + y * 800;
-        volatile unsigned int* d = gfxi_lfb + y * 800;
-        gfxi_copy_words(d, s, (y1 - y) * 800);
+    if (x == 0 && x1 == GFX_W) {
+        const unsigned int* s = gfxi_back + y * GFX_W;
+        volatile unsigned int* d = gfxi_lfb + y * GFX_W;
+        gfxi_copy_words(d, s, (y1 - y) * GFX_W);
         return;
     }
-    const unsigned int* s = gfxi_back + y * 800 + x;
-    volatile unsigned int* d = gfxi_lfb + y * 800 + x;
+    const unsigned int* s = gfxi_back + y * GFX_W + x;
+    volatile unsigned int* d = gfxi_lfb + y * GFX_W + x;
     unsigned int n = x1 - x;
-    for (int j = y; j < y1; j++, s += 800, d += 800) gfxi_copy_words(d, s, n);
+    for (int j = y; j < y1; j++, s += GFX_W, d += GFX_W) gfxi_copy_words(d, s, n);
 }
 static void gfxi_draw_cursor() {
     if (!gfxi_cshow) return;
     int j0 = gfxi_cy < 0 ? -gfxi_cy : 0;
-    int j1 = gfxi_cy + CUR_H > 600 ? 600 - gfxi_cy : CUR_H;
+    int j1 = gfxi_cy + CUR_H > GFX_HT ? GFX_HT - gfxi_cy : CUR_H;
     int i0 = gfxi_cx < 0 ? -gfxi_cx : 0;
-    int i1 = gfxi_cx + CUR_W > 800 ? 800 - gfxi_cx : CUR_W;
+    int i1 = gfxi_cx + CUR_W > GFX_W ? GFX_W - gfxi_cx : CUR_W;
     for (int j = j0; j < j1; j++) {
-        volatile unsigned int* row = gfxi_lfb + (gfxi_cy + j) * 800 + gfxi_cx;
+        volatile unsigned int* row = gfxi_lfb + (gfxi_cy + j) * GFX_W + gfxi_cx;
         unsigned int bl = gfxi_cur_black[j], wh = gfxi_cur_white[j];
         for (int i = i0; i < i1; i++) {
             if ((bl >> i) & 1) row[i] = 0x000000;
@@ -488,7 +488,7 @@ void gfx_flip_rect(int x, int y, int w, int h) {
     if (gfxi_cshow && x < gfxi_cx + CUR_W && x + w > gfxi_cx && y < gfxi_cy + CUR_H && y + h > gfxi_cy)
         gfxi_draw_cursor();
 }
-void gfx_flip() { gfx_flip_rect(0, 0, 800, 600); }
+void gfx_flip() { gfx_flip_rect(0, 0, GFX_W, GFX_HT); }
 void gfx_cursor_set(int x, int y) {
     if (!gfx_ok) return;
     if (x == gfxi_cx && y == gfxi_cy) return;
@@ -502,4 +502,168 @@ void gfx_cursor_show(bool on) {
     if (!on) gfxi_copy_rect(gfxi_cx, gfxi_cy, CUR_W, CUR_H);
     gfxi_cshow = on;
     if (on) gfxi_draw_cursor();
+}
+
+
+// =====================================================================================================================
+// Vista additions
+// =====================================================================================================================
+#define VW_MIX(s, d, a) ((((((s) & 0xFF00FFu) * (unsigned)(a) + ((d) & 0xFF00FFu) * (unsigned)(256 - (a))) >> 8) & 0xFF00FFu) | \
+                         (((((s) & 0x00FF00u) * (unsigned)(a) + ((d) & 0x00FF00u) * (unsigned)(256 - (a))) >> 8) & 0x00FF00u))
+
+void gfx_blend(int x, int y, int w, int h, unsigned int c, int a) {
+    int x1 = x + w, y1 = y + h;
+    if (x < gcx0) x = gcx0;
+    if (y < gcy0) y = gcy0;
+    if (x1 > gcx1) x1 = gcx1;
+    if (y1 > gcy1) y1 = gcy1;
+    if (x >= x1 || y >= y1) return;
+    if (a >= 256) { gfx_fill(x, y, x1 - x, y1 - y, c); return; }
+    if (a <= 0) return;
+    for (int j = y; j < y1; j++) {
+        unsigned int* d = gfxi_back + j * GFX_W + x;
+        for (int i = x; i < x1; i++, d++) *d = VW_MIX(c, *d, a);
+    }
+}
+
+static const unsigned char vw_round[6] = { 0, 1, 1, 2, 3, 5 };   // pixels cut off the first rows, indexed by radius (largest cut first row)
+// insets for corner rows: radius r -> row0 inset, row1 inset ...
+static int vw_inset(int r, int row) {
+    static const signed char t[6][5] = { {0,0,0,0,0}, {1,0,0,0,0}, {2,1,0,0,0}, {3,1,1,0,0}, {4,2,1,1,0}, {5,3,2,1,1} };
+    if (r < 0) r = 0;
+    if (r > 5) r = 5;
+    if (row >= 5) return 0;
+    return t[r][row];
+}
+void gfx_blend_gv(int x, int y, int w, int h, unsigned int c0, unsigned int c1, int a0, int a1, int top_r, int bot_r) {
+    (void)vw_round;
+    if (w <= 0 || h <= 0) return;
+    int ys = y < gcy0 ? gcy0 : y, ye = y + h > gcy1 ? gcy1 : y + h;
+    for (int j = ys; j < ye; j++) {
+        int row = j - y;
+        int t = h > 1 ? row * 256 / (h - 1) : 0;
+        unsigned int c = gfx_mix(c0, c1, t);
+        int a = a0 + (a1 - a0) * t / 256;
+        int in = 0;
+        if (row < 5 && top_r) in = vw_inset(top_r, row);
+        int rb = h - 1 - row;
+        if (rb < 5 && bot_r) { int i2 = vw_inset(bot_r, rb); if (i2 > in) in = i2; }
+        gfx_blend(x + in, j, w - 2 * in, 1, c, a);
+    }
+}
+
+void gfx_icon(int x, int y, const unsigned int* pal, const unsigned char* px, int w, int h) {
+    int j0 = 0, j1 = h, i0 = 0, i1 = w;
+    if (x + i0 < gcx0) i0 = gcx0 - x;
+    if (y + j0 < gcy0) j0 = gcy0 - y;
+    if (x + i1 > gcx1) i1 = gcx1 - x;
+    if (y + j1 > gcy1) j1 = gcy1 - y;
+    for (int j = j0; j < j1; j++) {
+        unsigned int* d = gfxi_back + (y + j) * GFX_W + x + i0;
+        const unsigned char* s = px + j * w + i0;
+        for (int i = i0; i < i1; i++, d++, s++) {
+            unsigned int p = pal[*s];
+            unsigned int a = p >> 24;
+            if (a == 0) continue;
+            if (a >= 250) { *d = p & 0xFFFFFF; continue; }
+            a += a >> 7;                                  // 0..255 -> 0..256
+            unsigned int sc = p & 0xFFFFFF;
+            *d = VW_MIX(sc, *d, a);
+        }
+    }
+}
+
+void gfx_text_glow(int x, int y, const char* s, unsigned int fg) {
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++)
+            if (dx || dy) gfx_text(x + dx, y + dy, s, 0x0A1A2C, -1);
+    gfx_text(x, y, s, fg, -1);
+}
+
+// ---- wallpaper: an "aurora" drawn once at 1/4 size, stretched to full size with bilinear smoothing ----
+#define WP_Q 4
+#define WP_W (GFX_W / WP_Q)
+#define WP_H (GFX_HT / WP_Q)
+static unsigned int* gfxi_wall = (unsigned int*)0x2500000;       // GFX_W*GFX_HT*4 bytes (3 MB), below the 64 MB RAM limit
+static unsigned char* const wp_small = (unsigned char*)0x2850000;     // high RAM (see note in gapp_paint.cpp)
+
+static int wp_glow(int dx, int dy, int r) {                       // 0..256, smooth round falloff
+    int d2 = dx * dx + dy * dy, r2 = r * r;
+    if (d2 >= r2) return 0;
+    int t = 256 - (d2 * 256) / r2;
+    return (t * t) >> 8;
+}
+static int wp_abs(int v) { return v < 0 ? -v : v; }
+static bool wp_done = false;
+void gfx_wallpaper_make() {
+    if (wp_done) return;
+    wp_done = true;
+    for (int y = 0; y < WP_H; y++) {
+        for (int x = 0; x < WP_W; x++) {
+            int r = 6 + (y * 6) / WP_H, g = 20 + (y * 40) / WP_H, b = 36 + (y * 34) / WP_H;     // dark blue-teal vertical gradient
+            int t;
+            t = wp_glow(x - 55, y - 175, 150) * 200 / 256;  r += t * 70 / 256;  g += t * 230 / 256;  b += t * 160 / 256;   // green glow bottom left
+            t = wp_glow(x - 205, y - 15, 125) * 150 / 256;  r += t * 40 / 256;  g += t * 110 / 256;  b += t * 220 / 256;   // blue glow top right
+            t = wp_glow(x - 150, y - 115, 95) * 100 / 256;  r += t * 30 / 256;  g += t * 170 / 256;  b += t * 170 / 256;   // teal glow centre
+            // two soft light streaks
+            int d = wp_abs(90 * x + 256 * (y - 150)) / 271;                       // distance to the line (0,150)-(256,60)
+            if (d < 16) { t = 256 - d * 16; t = (t * t) >> 8; t = t * 70 / 256; int fade = 256 - wp_abs(x - 110) * 256 / 190; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 120 / 256; g += t * 255 / 256; b += t * 220 / 256; }
+            d = wp_abs(70 * x + 256 * (y - 120)) / 265;
+            if (d < 10) { t = 256 - d * 25; t = (t * t) >> 8; t = t * 45 / 256; int fade = 256 - wp_abs(x - 170) * 256 / 170; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 90 / 256; g += t * 220 / 256; b += t * 255 / 256; }
+            if (r > 255) r = 255;
+            if (g > 255) g = 255;
+            if (b > 255) b = 255;
+            unsigned char* p = wp_small + (y * WP_W + x) * 3;
+            p[0] = (unsigned char)r; p[1] = (unsigned char)g; p[2] = (unsigned char)b;
+        }
+    }
+    for (int y = 0; y < GFX_HT; y++) {
+        int sy = (y - WP_Q / 2 + WP_Q * 64) / WP_Q - 64;                         // source row above (can be -1)
+        int fy = ((y - WP_Q / 2 + WP_Q * 64) % WP_Q) * 64;                       // 0..192 weight of the lower row
+        int sy1 = sy + 1;
+        if (sy < 0) sy = 0;
+        if (sy1 < 0) sy1 = 0;
+        if (sy >= WP_H) sy = WP_H - 1;
+        if (sy1 >= WP_H) sy1 = WP_H - 1;
+        unsigned int* d = gfxi_wall + y * GFX_W;
+        for (int x = 0; x < GFX_W; x++) {
+            int sx = (x - WP_Q / 2 + WP_Q * 64) / WP_Q - 64;
+            int fx = ((x - WP_Q / 2 + WP_Q * 64) % WP_Q) * 64;
+            int sx1 = sx + 1;
+            if (sx < 0) sx = 0;
+            if (sx1 < 0) sx1 = 0;
+            if (sx >= WP_W) sx = WP_W - 1;
+            if (sx1 >= WP_W) sx1 = WP_W - 1;
+            const unsigned char* p00 = wp_small + (sy * WP_W + sx) * 3;
+            const unsigned char* p10 = wp_small + (sy * WP_W + sx1) * 3;
+            const unsigned char* p01 = wp_small + (sy1 * WP_W + sx) * 3;
+            const unsigned char* p11 = wp_small + (sy1 * WP_W + sx1) * 3;
+            unsigned int c = 0;
+            for (int k = 0; k < 3; k++) {
+                int top = p00[k] * (256 - fx) + p10[k] * fx;
+                int bot = p01[k] * (256 - fx) + p11[k] * fx;
+                int v = (top * (256 - fy) + bot * fy) >> 16;
+                c |= (unsigned int)v << (16 - 8 * k);
+            }
+            d[x] = c;
+        }
+    }
+}
+void gfx_wallpaper_blit(int x, int y, int w, int h) {
+    int x1 = x + w, y1 = y + h;
+    if (x < gcx0) x = gcx0;
+    if (y < gcy0) y = gcy0;
+    if (x1 > gcx1) x1 = gcx1;
+    if (y1 > gcy1) y1 = gcy1;
+    if (x >= x1 || y >= y1) return;
+    unsigned int n = x1 - x;
+    for (int j = y; j < y1; j++) gfxi_copy_words(gfxi_back + j * GFX_W + x, gfxi_wall + j * GFX_W + x, n);
+}
+
+// one font glyph drawn s times bigger (s x s blocks), for big letters on the log-on avatars
+void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s) {
+    const unsigned char* g = gfxi_font + ch * 16;
+    for (int r = 0; r < 16; r++)
+        for (int k = 0; k < 8; k++)
+            if (g[r] & (0x80 >> k)) gfx_fill(x + k * s, y + r * s, s, s, fg);
 }
