@@ -1,6 +1,6 @@
 # XIE
 
-A small operating system written from scratch in x86 assembly and C++, built by AE.
+A small operating system written from scratch in x86 assembly and C++, built by me.
 It boots in QEMU, runs in 32-bit protected mode, and has a desktop with a mouse,
 a file system on a virtual disk, and several apps.
 
