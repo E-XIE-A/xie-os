@@ -111,8 +111,6 @@ static const Topic topics[] = {
 "XIE is written in x86 assembly and C++ and runs on a PC\n"
 "(or QEMU). It has its own boot loader, kernel, window system,\n"
 "JPEG decoder, FAT32 driver and Sound Blaster 16 driver.\n\n"
-"Parts of XIE were written with the help of Claude, an AI\n"
-"assistant made by Anthropic.\n\n"
 "Source code: github.com/E-XIE-A/xie-os" },
 };
 #define NT ((int)(sizeof(topics) / sizeof(topics[0])))
