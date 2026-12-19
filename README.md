@@ -1,8 +1,17 @@
 # XIE — a hobby operating system
 
+<p align="center"><img src="screenshots/xie-desktop.png" alt="The XIE desktop" width="860"></p>
+
+<p align="center"><em>The XIE desktop, running in QEMU. Every pixel here is drawn by XIE itself.</em></p>
+
 XIE is a small operating system written from scratch in **x86 assembly and C++**. It boots on a PC (or in the QEMU emulator) into a **1024x768 Windows Vista / Aero-style desktop** with a log-on screen, a Start menu, draggable windows, and a handful of apps: files, text editor, pictures, music and video player, paint, games and more.
 
 > XIE is a learning project, not a production system.
+
+<p align="center">
+<img src="screenshots/xie-logon.png" alt="Log-on screen" width="420"> <img src="screenshots/xie-start-menu.png" alt="Start menu" width="420"><br>
+<img src="screenshots/xie-media-player.png" alt="Media Player" width="420"> <img src="screenshots/xie-web-browser.png" alt="Web browser" width="420">
+</p>
 
 > **Older versions** of this README described an 800x600 "Windows 2000" look. That is gone. XIE is now 1024x768 and Vista-styled.
 

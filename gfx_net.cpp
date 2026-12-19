@@ -1024,16 +1024,20 @@ int net_fetch_http_port(const char* host, const char* path, u32 port, char* buf,
     lcat(req, sizeof(req), "GET "); lcat(req, sizeof(req), path); lcat(req, sizeof(req), " HTTP/1.0\r\nHost: "); lcat(req, sizeof(req), host);
     lcat(req, sizeof(req), "\r\nUser-Agent: XIE\r\nConnection: close\r\n\r\n");
     int rl = slen(req), sent = 0;
-    u32 t = ticks;
+    u32 t = ticks; const u32 t0w = ticks;
     while (sent < rl) {
         int n = tcp_write(h, req + sent, rl - sent);
         if (n < 0) { tcp_close(h); return -3; }
+        if ((ticks - t0w) > 1500) { tcp_close(h); return -3; }
         if (n > 0) { sent += n; t = ticks; }
         else if ((ticks - t) > 500) { tcp_close(h); return -3; }
         else net_nap();
     }
-    int total = 0; u32 last = ticks;
+    // Overall time limit: the idle timer below is reset by every byte, so a hostile site that drips one byte every few seconds could keep us
+    // here (and the whole screen frozen) for days. Whatever happens, give up after 15 seconds.
+    int total = 0; u32 last = ticks; const u32 started = ticks;
     while (total < max - 1) {
+        if ((ticks - started) > 1500) { tcp_close(h); buf[0] = 0; return -3; }
         int n = tcp_read(h, buf + total, max - 1 - total);
         if (n > 0) { total += n; last = ticks; }
         else if (n < 0) break;

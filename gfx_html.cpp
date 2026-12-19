@@ -81,6 +81,7 @@ struct HtmlPage {
     HItem* items; int nitems, cap;
     HLink* links; int nlinks;
     HImg img[MAX_IMGS]; int nimg; unsigned int img_px;
+    int nfetch; unsigned int t0;      // pictures/style sheets we have TRIED to download for this page, and when the page started loading
     Rule* rules; int nrules; Decl* decls; int ndecls; int nsheets;
     bool stop;
     unsigned int text_total; int nnodes;
@@ -580,10 +581,19 @@ static void add_text(const char* raw, unsigned int n, int mode) {
     t->text = buf; t->tlen = (unsigned short)(l > 60000 ? 60000 : l); P->text_total += l;
     append(top, t);
 }
+// A page may only TRY to download a few extra files and only spend a few seconds doing it (downloads block the screen). A hostile page with
+// thousands of <img> tags, or pictures from a slow server, used to freeze the whole OS for minutes.
+extern volatile unsigned int ticks;
+static bool fetch_budget() {
+    if (P->nfetch >= 24 || (ticks - P->t0) > 2000) { limit("too many files to download"); return false; }
+    P->nfetch++;
+    return true;
+}
 // Reads a linked style sheet (same site only, text/css only, small) and parses it.
 static void load_sheet(const char* href) {
     char abs[WEB_MAX_URL + 8], mime[40]; unsigned char* d; unsigned int l;
     if (!web_resolve(P->url, href, abs, sizeof(abs)) || !web_subresource_ok(P->url, abs)) { P->info.nblocked++; return; }
+    if (!fetch_budget()) return;
     int rc = web_fetch_ex(abs, &d, &l, mime, sizeof(mime), 100 * 1024);
     if (rc == 0 && eq(mime, "text/css")) css_parse((const char*)d, (int)l);
     web_free(d);
@@ -851,6 +861,7 @@ static int load_image(Node* n) {
     if (!src) { n->cnt = -1; return -2; }
     if (!web_resolve(P->url, src, abs, sizeof(abs)) || !web_subresource_ok(P->url, abs)) { P->info.nblocked++; n->cnt = -1; return -2; }
     for (int k = 0; k < P->nimg; k++) if (P->img[k].url && eq(P->img[k].url, abs)) { n->cnt = k + 1; return k; }
+    if (!fetch_budget()) { n->cnt = -1; return -2; }
     int rc = web_fetch_ex(abs, &d, &l, mime, sizeof(mime), 1024 * 1024);
     if (rc == 0 && mime[0] == 'i') { char* u = dup(abs, (unsigned)slen(abs)); slot = decode_image(d, l, u); }
     web_free(d);
@@ -1107,7 +1118,7 @@ HtmlPage* html_load(const char* url, const unsigned char* data, unsigned int len
     p->ar = (char*)web_alloc(cap);
     if (!p->ar) { web_free(p); return 0; }
     p->ar_cap = cap - 96 * 1024; P = p;                                       // keep 96 KB spare so layout still works when the parse filled the arena
-    p->info.canvas = 0xFFFFFF; p->doc = 0;
+    p->info.canvas = 0xFFFFFF; p->doc = 0; p->nfetch = 0; p->t0 = ticks;
     p->url = dup(url, (unsigned)slen(url));
     p->rules = (Rule*)A(sizeof(Rule) * MAX_RULES); p->decls = (Decl*)A(sizeof(Decl) * MAX_DECLS); p->links = (HLink*)A(sizeof(HLink) * MAX_LINKS);
     p->doc = new_node(0, T_none);
