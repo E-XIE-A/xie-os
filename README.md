@@ -2,7 +2,7 @@
 
 XIE is a small operating system written from scratch in **x86 assembly and C++**. It boots on a PC (or in the QEMU emulator) into a **1024x768 Windows Vista / Aero-style desktop** with a log-on screen, a Start menu, draggable windows, and a handful of apps: files, text editor, pictures, music and video player, paint, games and more.
 
-> **Honest note: this OS was built with heavy help from Claude, an AI assistant made by Anthropic.** The author directed the project, tested it and made the design decisions; much of the code and documentation was written together with Claude. XIE is a learning project, not a production system.
+
 
 > **Older versions** of this README described an 800x600 "Windows 2000" look. That is gone. XIE is now 1024x768 and Vista-styled.
 
