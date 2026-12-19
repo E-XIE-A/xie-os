@@ -297,6 +297,8 @@ const char* web_error_text(int c) {
         case WEB_E_BLOCKED: return "This content type is blocked";
         case WEB_E_REDIRECT: return "Unsafe redirect refused";
         case WEB_E_NOTLS: return "https:// needs TLS, which XIE does not have yet. Nothing was sent.";
+        case WEB_E_TLS: return "Secure connection failed";
+        case WEB_E_TRUNC: return "The page was cut off";
     }
     return "Error";
 }
@@ -310,19 +312,19 @@ const char* web_error_text(int c) {
 //   3. Read at most maxlen bytes (stop and return WEB_E_TOOBIG beyond that), parse the status line + headers, copy the Content-Type into mime.
 //   4. 301/302/303/307/308: put the Location header into redirect_to and return WEB_REDIRECT (web_fetch checks web_redirect_ok and counts hops).
 //   5. Return the body in memory from web_alloc(), with a 0 byte after it, *len = body size, and return 0.
-// Wired now for plain http (port 80 or the URL port). https is refused with WEB_E_NOTLS until a TLS stack exists.
+// Wired for plain http (port 80 or the URL port) and for https (TLS 1.3, port 443 or the URL port, certificate always checked).
 int net_fetch_stub(const WebUrl* u, unsigned char** data, unsigned int* len, char* mime, int mimemax,
                    unsigned int maxlen, char* redirect_to, int redirmax) {
     *data = 0; *len = 0;
-    // https needs TLS (certificate checks!). XIE does not have a TLS stack yet, and sending a "secure" page over plain TCP would be a lie,
-    // so https is refused with its own message rather than falling back to http.
-    if (u->scheme[0] == 'h' && u->scheme[4] == 's') return WEB_E_NOTLS;
+    // https goes through TLS 1.3 (gfx_tls.cpp) with the certificate checked. It never falls back to plain http.
+    const bool tls = (u->scheme[0] == 'h' && u->scheme[4] == 's');
     if (!net_present() || !net_wait_up(300)) return WEB_E_NONET;
     unsigned int cap = maxlen + 8192;                       // headers + body + the 0 byte
     char* buf = (char*)web_alloc(cap);
     if (!buf) return WEB_E_MEM;
-    int r = net_fetch_http_port(u->host, u->path, (unsigned int)(u->port ? u->port : 80), buf, (int)cap - 1);
-    if (r < 0) { web_free(buf); return WEB_E_NONET; }
+    int r = tls ? net_fetch_https_port(u->host, u->path, (unsigned int)(u->port ? u->port : 443), buf, (int)cap - 1)
+                : net_fetch_http_port(u->host, u->path, (unsigned int)(u->port ? u->port : 80), buf, (int)cap - 1);
+    if (r < 0) { web_free(buf); return (tls && r == -5) ? WEB_E_TLS : WEB_E_NONET; }
     // ---- status line: "HTTP/1.x 200 OK" ----
     int status = 0;
     if (r < 12 || buf[0] != 'H' || buf[1] != 'T' || buf[2] != 'T' || buf[3] != 'P') { web_free(buf); return WEB_E_NOTFOUND; }
@@ -334,6 +336,7 @@ int net_fetch_stub(const WebUrl* u, unsigned char** data, unsigned int* len, cha
     for (int i = 0; i + 3 < r; i++) if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') { body = i + 4; break; }
     if (body < 0) { web_free(buf); return WEB_E_NOTFOUND; }
     mime[0] = 0; if (redirect_to) redirect_to[0] = 0;
+    long clen = -1;                                          // Content-Length, if the server sent one
     for (int i = 0; i < body; ) {                            // walk the header lines (case-insensitive names)
         int ls = i; while (i < body && buf[i] != '\n') i++;
         int le = i; i++;
@@ -343,6 +346,7 @@ int net_fetch_stub(const WebUrl* u, unsigned char** data, unsigned int* len, cha
         int vs = c + 1; while (vs < le && buf[vs] == ' ') vs++;
         char nm[16]; int nl = 0; for (int k = ls; k < c && nl < 15; k++) nm[nl++] = lc(buf[k]); nm[nl] = 0;
         if (!scmp(nm, "content-type")) { int m = 0; while (vs < le && m < mimemax - 1) mime[m++] = buf[vs++]; mime[m] = 0; }
+        else if (!scmp(nm, "content-length")) { long v = 0; int k = vs; if (k < le) { for (; k < le && buf[k] >= '0' && buf[k] <= '9' && v < 100000000; k++) v = v * 10 + (buf[k] - '0'); if (k == le) clen = v; } }
         else if (!scmp(nm, "location") && redirect_to) { int m = 0; while (vs < le && m < redirmax - 1) redirect_to[m++] = buf[vs++]; redirect_to[m] = 0; }
     }
     if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) { web_free(buf); return redirect_to && redirect_to[0] ? WEB_REDIRECT : WEB_E_REDIRECT; }
@@ -350,6 +354,8 @@ int net_fetch_stub(const WebUrl* u, unsigned char** data, unsigned int* len, cha
     if (!mime[0]) scpy(mime, "text/html", mimemax);
     unsigned int n = (unsigned int)(r - body);
     if (n > maxlen) { web_free(buf); return WEB_E_TOOBIG; }
+    // Over TLS an attacker can cut a connection short. A page is complete if the server said "close_notify" or if its Content-Length matches.
+    if (tls && ((clen >= 0 && (unsigned long)clen != n) || (clen < 0 && !net_https_clean))) { web_free(buf); return WEB_E_TRUNC; }
     for (unsigned int i = 0; i < n; i++) buf[i] = buf[body + i];     // slide the body to the front of the buffer
     buf[n] = 0;
     *data = (unsigned char*)buf; *len = n;
@@ -444,7 +450,7 @@ static void page_security(WebBuf* b) {
 static void page_version(WebBuf* b) {
     wb_add(b, "<html><head><title>About Web</title>"); wb_add(b, STYLE); wb_add(b, "</head><body><h1>Web 1.0</h1><div class=card><p>The XIE web browser.</p><ul>"
               "<li>HTML5-style forgiving parser, small CSS subset<li>Fonts: 8x16 bitmap, 1x and 2x<li>Pictures: BMP and JPEG (PNG when the decoder is built in)"
-              "<li>Schemes: https, http (with warning), file, about<li>Network: <b>not connected yet</b></ul><p>Memory used right now: ");
+              "<li>Schemes: https, http (with warning), file, about<li>Network: <b>https (TLS 1.3), plain http after a warning</b></ul><p>Memory used right now: ");
     wb_num(b, mem_used / 1024); wb_add(b, " KB</p></div></body></html>");
 }
 // about:nosearch
@@ -462,6 +468,9 @@ static void page_error(WebBuf* b, int code, const char* url) {
     else if (code == WEB_E_BADURL) wb_add(b, "<p>The address could not be understood. Addresses with user:password@, brackets, spaces, or non-English letters in the host are refused. For international names type the xn-- form.</p>");
     else if (code == WEB_E_NOTFOUND) wb_add(b, "<p>There is no such file on the drive (or the drive is not mounted).</p>");
     else if (code == WEB_E_TOOBIG) wb_add(b, "<p>Pages bigger than 2 MB are not loaded.</p>");
+    else if (code == WEB_E_TLS) { wb_add(b, "<p>"); wb_esc(b, net_tls_error_text()); wb_add(b, "</p><p>XIE never lets you click through a bad certificate or a broken secure connection: the page is simply not loaded. "
+                                   "Nothing was sent to the site except the secure handshake.</p>"); }
+    else if (code == WEB_E_TRUNC) wb_add(b, "<p>The secure connection ended before the whole page arrived. This can be a network problem, or someone cutting the connection on purpose, so XIE does not show half a page.</p>");
     else if (code == WEB_E_BLOCKED) wb_add(b, "<p>Only web pages, text, style sheets and pictures (BMP, JPEG, PNG) can be shown. Nothing is downloaded or run.</p>");
     else if (code == WEB_E_REDIRECT) wb_add(b, "<p>The site tried to send you somewhere that is not allowed (another kind of address, an unencrypted page, or too many hops).</p>");
     else wb_add(b, "<p>Try again later.</p>");

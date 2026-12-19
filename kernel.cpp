@@ -1,3 +1,4 @@
+#include "sbx.h"
 #include "api.h"
 #include "gfx.h"
 #include "gfx_text.h"
@@ -176,6 +177,8 @@ volatile int key_head = 0;
 volatile int key_tail = 0;
 
 extern "C" void keyboard_stub();
+extern "C" void spurious7_stub();
+extern "C" void spurious15_stub();
 // Crypto library (gfx_crypto.cpp): every key press / mouse packet feeds its random number pool with the exact CPU time.
 extern "C" void crypto_entropy_event(unsigned int source);
 
@@ -438,6 +441,9 @@ unsigned int schedule(unsigned int esp) {
 }
 
 extern "C" void timer_stub();
+extern "C" void sbx_crash(const char* why, unsigned int eip, unsigned int addr);   // gfx_sandbox.cpp
+extern volatile bool g_sbx_active;
+extern volatile unsigned int g_sbx_cpu, g_sbx_cpu_limit;
 
 int theme = 0;
 int pointer_speed = 1;
@@ -477,6 +483,11 @@ extern "C" unsigned int timer_handler(unsigned int esp) {
         speaker_off_at = 0;
     }
     outb(0x20, 0x20);
+    // Watchdog for the browser renderer: count the ticks in which the CPU was running ring 3 code (CS has RPL 3). Too many = it is stuck
+    // in a loop (a hostile page can try that): stop it. Time spent in the kernel on its behalf (downloads) does not count.
+    if (g_sbx_active && (*(unsigned int*)(esp + 36) & 3) == 3) {
+        if (++g_sbx_cpu > g_sbx_cpu_limit) sbx_crash("ran too long (watchdog)", *(unsigned int*)(esp + 32), 0);
+    }
     return schedule(esp);
 }
 
@@ -512,6 +523,8 @@ void init_interrupts() {
     set_idt_entry(0x21, (unsigned int)keyboard_stub);
     set_idt_entry(0x20, (unsigned int)timer_stub);
     set_idt_entry(0x2C, (unsigned int)mouse_stub);
+    set_idt_entry(0x27, (unsigned int)spurious7_stub);      // spurious interrupts are harmless: ignore them instead of showing a STOP screen
+    set_idt_entry(0x2F, (unsigned int)spurious15_stub);
     init_timer();
     idt_pointer.limit = sizeof(idt) - 1;
     idt_pointer.base = (unsigned int)idt;
@@ -1772,13 +1785,14 @@ GdtPointer g_gdt_ptr;
 extern "C" Tss g_tss;
 Tss g_tss;
 
-extern "C" int enter_user(unsigned int entry, unsigned int user_esp);
+extern "C" int enter_user(unsigned int entry, unsigned int user_esp, unsigned int page_dir);
 extern "C" void leave_user(int code);
 extern "C" void paging_off();
 extern "C" void paging_on();
 extern "C" char etext[];                        // end of the kernel's code (linker symbol)
 #define PAGE_DIR_K 0x3FB000u            // kernel-only page directory (always on); kernel_sec.asm knows this address
 #define PT0_K      0x3FC000u
+#define PAGE_DIR_SB 0x3FD000u           // page directory used while the browser renderer runs (see gfx_sandbox.cpp)
 extern "C" void syscall_stub();
 extern "C" unsigned int isr_table[32];
 
@@ -1819,9 +1833,19 @@ static void build_page_tables() {
     pd[1] = PT1_ADDR | 0x07;                             // (the directory entry needs the user bit too)
     for (unsigned int i = 2; i < 1024; i++) {
         pd[i] = (i << 22) | 0x83;                        // 4 MB page, identity, present+writable+big page, supervisor only
-        if (i >= 16) {
-            pd[i] |= 0x18;                               // above 64 MB (screen memory, hardware): do not cache
+        if (i >= 32) {
+            pd[i] |= 0x18;                               // above 128 MB (screen memory, hardware): do not cache
         }
+    }
+    // The page directory of the browser SANDBOX (sbx.h): exactly like the kernel tables, except that the 24 MB box is user memory.
+    // The normal user window (0x400000) is NOT user memory here, so the renderer cannot even see the little test programs.
+    unsigned int* pds = (unsigned int*)PAGE_DIR_SB;
+    pds[0] = PT0_ADDR | 0x03;
+    pds[1] = 0x400000u | 0x83;
+    for (unsigned int i = 2; i < 1024; i++) {
+        pds[i] = (i << 22) | 0x83;
+        if (i >= 32) pds[i] |= 0x18;
+        if (i >= SB_PD_FIRST && i <= SB_PD_LAST) pds[i] |= 0x04;    // bit 2: ring 3 may use these six 4 MB pages
     }
     // The always-on KERNEL tables: like the above but page 0 is NOT mapped (NULL pointer = instant fault), nothing is user-accessible,
     // and the kernel's code pages are read-only.
@@ -1838,7 +1862,7 @@ static void build_page_tables() {
     pdk[1] = 0x400000u | 0x83;                                   // 4 MB .. 8 MB: plain supervisor page (the user window is only in the user tables)
     for (unsigned int i = 2; i < 1024; i++) {
         pdk[i] = (i << 22) | 0x83;
-        if (i >= 16) pdk[i] |= 0x18;
+        if (i >= 32) pdk[i] |= 0x18;
     }
 }
 
@@ -1956,8 +1980,16 @@ static void kill_user(const char* why, unsigned int eip, bool with_addr, unsigne
 }
 
 // regs[0..7] = edi esi ebp esp ebx edx ecx eax (pushad), regs[8] = vector, regs[9] = error code, regs[10..12] = eip cs eflags
+extern "C" void sbx_crash(const char* why, unsigned int eip, unsigned int addr);
+extern "C" void sbx_syscall(unsigned int* regs);
+extern volatile bool g_sbx_active;
 extern "C" void exception_handler(unsigned int* regs) {
     unsigned int vec = regs[8], err = regs[9], eip = regs[10], cs = regs[11];
+    if ((cs & 3) == 3 && g_sbx_active) {                  // the browser renderer broke a rule: stop only the renderer
+        unsigned int cr2 = 0;
+        if (vec == 14) asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+        sbx_crash(exception_names[vec & 31], eip, cr2);
+    }
     if ((cs & 3) == 3 && g_user_running) {
         unsigned int cr2 = 0;
         if (vec == 14) {
@@ -1974,6 +2006,7 @@ static bool user_range_ok(unsigned int p, unsigned int len) {
 
 // int 0x80: regs[7] = eax = system call number (and the return value), regs[4] = ebx = argument
 extern "C" void syscall_handler(unsigned int* regs) {
+    if (g_sbx_active) { sbx_syscall(regs); return; }         // the renderer has its own (tiny) set of system calls
     unsigned int num = regs[7], arg = regs[4];
     if (num == 0) {                                      // exit(code)
         g_user_running = false;
@@ -2041,7 +2074,7 @@ void run_program(Terminal& term, const char* name) {
     g_prog_name = program_names[slot];
     g_user_shadow = (void*)text_buf;
     g_user_running = true;
-    enter_user(USER_BASE, USER_END - 16);                        // returns when the program exits or is killed
+    enter_user(USER_BASE, USER_END - 16, PAGE_DIR_ADDR);                        // returns when the program exits or is killed
     g_user_running = false;
 }
 

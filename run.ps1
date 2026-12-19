@@ -25,7 +25,7 @@ $dispHelp = (& qemu-system-x86_64 -display help 2>&1 | Out-String)
 if ($dispHelp -match "(?m)^\s*sdl") { $dispArg = "sdl" } else { $dispArg = "gtk,zoom-to-fit=on" }
 Write-Host "XIE display: $dispArg"
 $qemuArgs = @(
-    "-m", "64",
+    "-m", "128",
     "-drive", "format=raw,file=os.img,if=ide,index=0",
     "-drive", "format=raw,file=disk.img,if=ide,index=1",
     "-audiodev", "$audioDrv,id=snd0",

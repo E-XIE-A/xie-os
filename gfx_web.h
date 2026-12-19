@@ -16,7 +16,7 @@
 
 // result codes of web_fetch(). 0 = fine, everything else is an error (and *data then holds a ready-made HTML error page)
 enum { WEB_OK = 0, WEB_E_NONET = -1, WEB_E_BADURL = -2, WEB_E_SCHEME = -3, WEB_E_NOTFOUND = -4, WEB_E_TOOBIG = -5,
-       WEB_E_MEM = -6, WEB_E_INSECURE = -7, WEB_E_BLOCKED = -8, WEB_E_REDIRECT = -9, WEB_E_NOTLS = -10 };
+       WEB_E_MEM = -6, WEB_E_INSECURE = -7, WEB_E_BLOCKED = -8, WEB_E_REDIRECT = -9, WEB_E_NOTLS = -10, WEB_E_TLS = -11, WEB_E_TRUNC = -12 };
 #define WEB_REDIRECT 1                     // returned by net_fetch_stub() when the server answered with a redirect
 
 // A parsed, normalised URL. path includes the "?query" but not the "#fragment".

@@ -17,7 +17,7 @@ PAGE_DIR equ 0x3F8000            ; the page directory built by init_security() i
 
 section .text
 
-; int enter_user(unsigned entry, unsigned user_esp)
+; int enter_user(unsigned entry, unsigned user_esp, unsigned page_dir)
 ; Switches the CPU to ring 3 and starts running a program. Comes back (as if returning from this function) when the
 ; program calls exit, or crashes (leave_user does the "return").
 enter_user:
@@ -32,7 +32,7 @@ enter_user:
     mov ecx, cr4
     or ecx, 0x10                 ; CR4.PSE: allow 4 MB pages
     mov cr4, ecx
-    mov ecx, PAGE_DIR
+    mov ecx, [esp + 28]          ; argument 3: which page directory to use (the normal user one, or the browser sandbox)
     mov cr3, ecx                 ; tell the CPU where the page tables are
     mov ecx, cr0
     or ecx, 0x80000000           ; CR0.PG: paging ON. From now on user code can only touch pages marked "user".
@@ -139,3 +139,16 @@ isr_table:
 
 section .bss
 saved_esp: resd 1
+
+; A "spurious" interrupt: the interrupt controller sometimes raises IRQ 7 (or 15) with nothing behind it. IRQ 7 must simply be ignored (no end-of-interrupt!).
+; IRQ 15 comes from the second controller: it needs no end-of-interrupt either, but the FIRST controller, which saw the cascade line, needs one.
+[global spurious7_stub]
+[global spurious15_stub]
+spurious7_stub:
+    iretd
+spurious15_stub:
+    push eax
+    mov al, 0x20
+    out 0x20, al
+    pop eax
+    iretd

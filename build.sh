@@ -12,7 +12,23 @@ FLAGS="-m32 -ffreestanding -fno-exceptions -fno-rtti -fno-pic -fno-pie -fstack-p
 #   -fno-strict-aliasing -fwrapv     older-style, forgiving rules for pointer casts and integer overflow
 #   -fno-delete-null-pointer-checks  keep null checks even when the compiler thinks they are "impossible"
 #   -mno-sse -mno-mmx -mno-sse2 -fno-tree-vectorize  never use SSE/MMX registers (the kernel does not enable them)
-GFXFLAGS="${FLAGS%-O0}-O2 -fno-builtin -fno-tree-loop-distribute-patterns -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -mno-sse -mno-mmx -mno-sse2 -fno-tree-vectorize"
+GFXFLAGS="${FLAGS%-O0}-O2 -fno-builtin -fno-tree-loop-distribute-patterns -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -mno-sse -mno-mmx -mno-sse2 -fno-tree-vectorize $KERNEL_EXTRA"
+
+# ---- the page renderer (ring 3, see sbx.h): html_engine + PNG + JPEG + URL helpers + font, linked on its own at 0x4000000 ----
+# -ffunction-sections + --gc-sections throw away everything the renderer does not use (network, disk ...), so it cannot even contain that code.
+SBXFLAGS="$GFXFLAGS -DSBX_BUILD $SBX_EXTRA -ffunction-sections -fdata-sections"   # (SBX_EXTRA=-DSBX_TEST makes the attack-test renderer)
+nasm -f elf32 sbx_entry.asm -o sbx_entry.o
+SBXOBJS="sbx_entry.o"
+for f in sbx_main html_engine gfx_png gfx_jpeg gfx_web gfx_font_aa; do
+    g++ $SBXFLAGS -c $f.cpp -o sbx_$f.o
+    SBXOBJS="$SBXOBJS sbx_$f.o"
+done
+ld -m elf_i386 --gc-sections -Ttext 0x4000000 -Tbss 0x4080000 -e _start --defsym __stack_chk_guard=0x4100010 $SBXOBJS -o /tmp/renderer_probe.elf
+objcopy -O binary -j .text -j .rodata -j .data /tmp/renderer_probe.elf renderer.bin
+RBSS=$(nm /tmp/renderer_probe.elf | awk '$3=="_end"{print $1}')
+if [ $((16#$RBSS)) -gt $((16#4100000)) ] || [ "$(stat -c%s renderer.bin)" -gt 524288 ]; then echo "ERROR: renderer too big (end 0x$RBSS)"; exit 1; fi
+echo "renderer.bin is $(stat -c%s renderer.bin) bytes, memory ends at 0x$RBSS"
+ld -r -m elf_i386 -b binary renderer.bin -o renderer_bin.o
 
 nasm -f bin rm_thunk.asm -o rm_thunk.bin
 nasm -f elf32 kernel_entry.asm -o kernel_entry.o
@@ -24,10 +40,10 @@ for f in gfx*.cpp gapp*.cpp; do
     g++ $GFXFLAGS -c $f -o ${f%.cpp}.o
     OBJS="$OBJS ${f%.cpp}.o"
 done
-ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 --oformat binary kernel_entry.o kernel.o kernel_sec.o $OBJS -o kernel.bin
+ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 --oformat binary kernel_entry.o kernel.o kernel_sec.o renderer_bin.o $OBJS -o kernel.bin
 
 # memory: BSS 0x100000..0x1F0000 (zeroed at start-up) | audio DMA 0x200000 | kernel image 0x210000..0x3D0000 (loaded above 1 MB by boot.asm) | programs 0x3E0000
-END=$(ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 -o /tmp/xie_probe_merge.elf kernel_entry.o kernel.o kernel_sec.o $OBJS 2>/dev/null; nm /tmp/xie_probe_merge.elf | awk '$3=="_end"{print $1}')
+END=$(ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 -o /tmp/xie_probe_merge.elf kernel_entry.o kernel.o kernel_sec.o renderer_bin.o $OBJS 2>/dev/null; nm /tmp/xie_probe_merge.elf | awk '$3=="_end"{print $1}')
 if [ -n "$END" ] && [ $((16#$END)) -gt $((16#1F0000)) ]; then
     echo "ERROR: kernel BSS ends at 0x$END, above 0x1F0000"
     exit 1

@@ -41,6 +41,9 @@ void tcp_close(int handle);                                 // sends FIN; the ha
 // returns the number of bytes stored, or a negative error: -1 no network, -2 DNS, -3 connect, -4 bad arguments
 int  net_fetch_http(const char* host, const char* path, char* buf, int max);
 int  net_fetch_http_port(const char* host, const char* path, unsigned int port, char* buf, int max);
+int  net_fetch_https_port(const char* host, const char* path, unsigned int port, char* buf, int max);   // TLS 1.3. -5 = TLS failed (see net_tls_error_text)
+const char* net_tls_error_text();
+extern bool net_https_clean;                              // after a successful https fetch: did the server end it with close_notify?
 
 // ---- terminal commands (net, ping, nslookup, httpget). out() prints text. Returns false if cmd is not one of ours ----
 bool net_command(const char* cmd, void (*out)(const char*));

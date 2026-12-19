@@ -210,7 +210,7 @@ including `gfx_crypto.h`, which pulls in the Monocypher headers.
   are new, small, and tested only by `cryptotest`.
 * Secrets can still sit in RAM after use in places we do not control (stack leftovers, caller buffers).
   There is no swap file, but there is also no memory protection between tasks yet.
-* No TLS, certificate handling, HKDF-based key schedule or protocol code yet. Those are next.
+* TLS 1.3, certificates and the HKDF key schedule are in gfx_tls*.cpp (see docs/security.md, "HTTPS / TLS 1.3"). No VPN code yet.
 * The vault format has no "key file" or multiple-password support, and hides neither length nor existence.
 * Argon2 uses 1 lane (no parallelism), and the default cost (8 MB, 8 passes) was tuned for QEMU's speed.
   On faster machines you may want to raise it; the cost is stored in the header, so old vaults still open.

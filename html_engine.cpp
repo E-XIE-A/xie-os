@@ -22,7 +22,7 @@
 #define MAX_LINKS   1500
 #define MAX_IMGS    16
 #define MAX_IMG_PX  1048576u   // one picture: 1 million pixels
-#define MAX_IMG_TOT 2097152u   // all pictures of a page together
+#define MAX_IMG_TOT 1572864u   // all pictures of a page together
 #define MAX_RULES   160
 #define MAX_DECLS   1200
 #define MAX_SHEETS  6          // <style> blocks + linked style sheets
@@ -583,7 +583,17 @@ static void add_text(const char* raw, unsigned int n, int mode) {
 }
 // A page may only TRY to download a few extra files and only spend a few seconds doing it (downloads block the screen). A hostile page with
 // thousands of <img> tags, or pictures from a slow server, used to freeze the whole OS for minutes.
+#ifdef SBX_BUILD
+// In the ring 3 renderer there is no kernel clock to read directly (the kernel copies it into the mailbox) and no direct network access:
+// pictures and style sheets are requested from the kernel with a system call, and the KERNEL decides whether that is allowed.
+unsigned int sbx_now();
+int sbx_fetch_ex(const char* url, unsigned char** data, unsigned int* len, char* mime, int mimemax, unsigned int maxlen);
+#define ticks sbx_now()
+#define HTML_FETCH sbx_fetch_ex
+#else
 extern volatile unsigned int ticks;
+#define HTML_FETCH web_fetch_ex
+#endif
 static bool fetch_budget() {
     if (P->nfetch >= 24 || (ticks - P->t0) > 2000) { limit("too many files to download"); return false; }
     P->nfetch++;
@@ -594,7 +604,7 @@ static void load_sheet(const char* href) {
     char abs[WEB_MAX_URL + 8], mime[40]; unsigned char* d; unsigned int l;
     if (!web_resolve(P->url, href, abs, sizeof(abs)) || !web_subresource_ok(P->url, abs)) { P->info.nblocked++; return; }
     if (!fetch_budget()) return;
-    int rc = web_fetch_ex(abs, &d, &l, mime, sizeof(mime), 100 * 1024);
+    int rc = HTML_FETCH(abs, &d, &l, mime, sizeof(mime), 100 * 1024);
     if (rc == 0 && eq(mime, "text/css")) css_parse((const char*)d, (int)l);
     web_free(d);
 }
@@ -862,7 +872,7 @@ static int load_image(Node* n) {
     if (!web_resolve(P->url, src, abs, sizeof(abs)) || !web_subresource_ok(P->url, abs)) { P->info.nblocked++; n->cnt = -1; return -2; }
     for (int k = 0; k < P->nimg; k++) if (P->img[k].url && eq(P->img[k].url, abs)) { n->cnt = k + 1; return k; }
     if (!fetch_budget()) { n->cnt = -1; return -2; }
-    int rc = web_fetch_ex(abs, &d, &l, mime, sizeof(mime), 1024 * 1024);
+    int rc = HTML_FETCH(abs, &d, &l, mime, sizeof(mime), 1024 * 1024);
     if (rc == 0 && mime[0] == 'i') { char* u = dup(abs, (unsigned)slen(abs)); slot = decode_image(d, l, u); }
     web_free(d);
     n->cnt = slot >= 0 ? slot + 1 : -1;

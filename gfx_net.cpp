@@ -2,7 +2,9 @@
 // Sections: 1 helpers, 2 PCI bus, 3 e1000 card, 4 Ethernet+ARP+IPv4, 5 ICMP (ping), 6 UDP+DHCP+DNS, 7 TCP, 8 HTTP, 9 terminal commands.
 // Rules we follow everywhere: every length and offset that comes from a packet is checked before it is used (no over-reads),
 // there are no listening sockets (unwanted packets are silently dropped), and random numbers come from the CPU time-stamp counter.
+#include "gfx_tls.h"
 #include "gfx_net.h"
+#include "gfx_crypto.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -49,16 +51,19 @@ static void lcat_num(char* dst, int cap, unsigned int v) {
     lcat(dst, cap, r);
 }
 
-// Random numbers: a tiny xorshift generator that is stirred with the CPU's time-stamp counter on every call.
-// Used for TCP start sequence numbers, DNS ids, DHCP ids and port numbers (so an outsider cannot guess them).
-static u32 rng_state = 0x2545F491;
+// Random numbers for TCP start sequence numbers, DNS ids, DHCP ids and port numbers. These MUST be unguessable: an outsider who can guess them
+// can inject data into our connections or forge DNS answers. (They used to come from a small xorshift generator, which can be worked out
+// from a few observed values.) Now they come from the kernel's ChaCha20 generator (crypto_random).
+static u32 rng_state = 0;
 static u32 net_rand() {
     u32 lo, hi;
     asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-    rng_state ^= lo ^ (hi << 7) ^ (ticks * 2654435761u);
-    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
-    if (rng_state == 0) rng_state = 0x9E3779B9;
-    return rng_state;
+    u32 stir[3] = { lo, hi, ticks };
+    crypto_random_add(stir, sizeof(stir));
+    u32 v = 0;
+    crypto_random(&v, sizeof(v));
+    rng_state = v;
+    return v;
 }
 
 // The "internet checksum": add up all 16-bit words, fold the carries back in, flip all bits.
@@ -331,7 +336,7 @@ static void arp_rx(const u8* p, int len) {
     u32 spa = rd32(p + 14), tpa = rd32(p + 24);
     if (spa == 0) return;
     if (op == 1 && my_ip != 0 && tpa == my_ip) {                 // somebody asks for us: answer (and remember them)
-        arp_store(spa, p + 8);
+        if (spa != my_gw && spa != my_dns) arp_store(spa, p + 8);     // a mere REQUEST may never change what we know about the router or DNS server
         arp_send(2, p + 8, spa, p + 8);
     } else if (op == 2 && arp_was_asked(spa)) {                  // an answer to something WE asked (unsolicited replies are ignored)
         arp_store(spa, p + 8);
@@ -415,6 +420,8 @@ static void ip_rx(const u8* p, int len) {
         if (!unicast && dst != 0xFFFFFFFFu && !(my_mask && dst == (my_ip | ~my_mask))) return;
     }
     if (src == 0xFFFFFFFFu || (src >> 28) == 0xE) return;        // never from broadcast / multicast
+    // impossible ("martian") source addresses: this machine itself (a "land" attack), the loopback range, 0.x.x.x and the reserved 240+ range
+    if ((my_ip != 0 && src == my_ip) || (src >> 24) == 127 || (src >> 24) == 0 || (src >> 28) == 0xF) return;
     if (proto == 1) icmp_rx(src, body, blen, unicast);
     else if (proto == 17) udp_rx(src, dst, body, blen);
     else if (proto == 6 && unicast) tcp_rx(src, dst, body, blen);
@@ -439,7 +446,11 @@ static u32 ping_target = 0; static volatile bool ping_got = false;
 static void icmp_rx(u32 src, const u8* p, int len, bool unicast) {
     if (len < 8) return;
     if (csum_done(csum_add(0, p, len)) != 0) return;
-    if (p[0] == 8 && p[1] == 0 && unicast) {                     // echo request -> echo reply
+    // Firewall: we do NOT answer pings. An answer tells a scanner that a machine is here. (We can still ping others: see net_ping.)
+    if (p[0] == 8 && p[1] == 0 && unicast) {
+        (void)icmp_win_start; (void)icmp_count;
+        return;
+    } else if (false) {                                          // the old echo-reply code is kept below for reference but never runs
         if (len > 1400) return;
         if ((ticks - icmp_win_start) >= 100) { icmp_win_start = ticks; icmp_count = 0; }
         if (icmp_count >= 5) return;                             // too many: stay quiet
@@ -657,6 +668,10 @@ static bool name_ok(const char* n, int* len_out) {              // letters, digi
 static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
 bool dns_resolve(const char* name, u32* out) {
+#ifdef XIE_TEST_DNS
+    // TEST BUILDS ONLY (build.sh with KERNEL_EXTRA=-DXIE_TEST_DNS): names ending in ".test" go to the test machine 10.0.2.2
+    { int l = 0; while (name[l]) l++; if (l > 5 && name[l-5]=='.' && name[l-4]=='t' && name[l-3]=='e' && name[l-2]=='s' && name[l-1]=='t') { *out = 0x0A000202u; return true; } }
+#endif
     if (net_parse_ip(name, out)) return true;
     int nl;
     if (!name || !name_ok(name, &nl)) return false;
@@ -1049,6 +1064,64 @@ int net_fetch_http_port(const char* host, const char* path, u32 port, char* buf,
     return total;
 }
 int net_fetch_http(const char* host, const char* path, char* buf, int max) { return net_fetch_http_port(host, path, 80, buf, max); }
+
+// =====================================================================================================================
+// HTTPS: the same request as above, inside a TLS 1.3 connection (gfx_tls.cpp). The certificate is checked against the site name and
+// the built-in list of authorities. There is NO click-through for a bad certificate: the page simply does not load.
+// =====================================================================================================================
+extern void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);       // gfx_shell.cpp: the CMOS clock
+struct TlsNet { int h; };
+static int tn_send(void* c, const uint8_t* d, int n) { int r = tcp_write(((TlsNet*)c)->h, d, n); if (r == 0) net_nap(); return r; }
+static int tn_recv(void* c, uint8_t* b, int n) { int r = tcp_read(((TlsNet*)c)->h, b, n); if (r == 0) net_nap(); return r; }
+static unsigned int tn_ticks(void*) { return ticks; }
+int net_tls_err = 0, net_tls_cert = 0;                         // details of the last https failure (for the error page)
+bool net_https_clean = false;                                  // the server ended the page with a proper close_notify
+const char* net_tls_error_text() { return tls_error_text(net_tls_err, net_tls_cert); }
+
+int net_fetch_https_port(const char* host, const char* path, u32 port, char* buf, int max) {
+    net_tls_err = 0; net_tls_cert = 0; net_https_clean = false;
+    if (!buf || max < 2) return -4;
+    buf[0] = 0;
+    if (!host || !path || !http_text_ok(host, 100, false) || !http_text_ok(path, 300, true) || port == 0 || port > 65535) return -4;
+    if (!net_wait_up(500)) return -1;
+    u32 ip;
+    if (!dns_resolve(host, &ip)) return -2;
+    int h = tcp_open(ip, port);
+    if (h < 0) return -3;
+    if (!tcp_wait_open(h, 800)) { tcp_close(h); return -3; }
+    TlsNet tn; tn.h = h;
+    TlsIO io; io.send = tn_send; io.recv = tn_recv; io.ticks = tn_ticks; io.ctx = &tn;
+    TlsConn* tc = tls_new(&io);
+    if (!tc) { tcp_close(h); return -5; }
+    int y, mo, d, hh, mi, s; shell_datetime(&y, &mo, &d, &hh, &mi, &s);
+    unsigned long long now = (unsigned long long)y * 10000000000ull + (unsigned long long)mo * 100000000ull + (unsigned long long)d * 1000000ull
+                           + (unsigned long long)hh * 10000ull + (unsigned long long)mi * 100ull + (unsigned long long)s;
+    const u32 started = ticks;
+    int rc = tls_connect(tc, host, now, 1200);
+    if (rc) { net_tls_err = rc; net_tls_cert = tls_cert_code(tc); tls_free(tc); tcp_close(h); return -5; }
+    char req[560]; req[0] = 0;
+    lcat(req, sizeof(req), "GET "); lcat(req, sizeof(req), path); lcat(req, sizeof(req), " HTTP/1.0\r\nHost: "); lcat(req, sizeof(req), host);
+    lcat(req, sizeof(req), "\r\nUser-Agent: XIE\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    rc = tls_write(tc, req, slen(req), 500);
+    if (rc) { net_tls_err = rc; tls_free(tc); tcp_close(h); return -3; }
+    int total = 0; u32 last = ticks; int end = 0;
+    while (total < max - 1) {
+        if ((ticks - started) > 2500) { tls_free(tc); tcp_close(h); buf[0] = 0; return -3; }        // 25 seconds for everything, handshake included
+        int n = tls_read(tc, buf + total, max - 1 - total);
+        if (n > 0) { total += n; last = ticks; }
+        else if (n < 0) { end = n; break; }
+        else if ((ticks - last) > 800) break;
+        else net_nap();
+    }
+    net_https_clean = (end == -1);
+    if (end < -2) { net_tls_err = end; tls_free(tc); tcp_close(h); buf[0] = 0; return -5; }
+    if (end == -1) tls_close_notify(tc);
+    tls_free(tc);
+    tcp_close(h);
+    buf[total] = 0;
+    return total;
+}
+
 
 // =====================================================================================================================
 // public: start-up, polling and status

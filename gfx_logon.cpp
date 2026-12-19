@@ -120,6 +120,13 @@ static void prof_load() {
         prof.last = 0;
         prof_save();
     }
+    // The file came from the drive, so treat every field as untrusted: names must end, avatar colours must be a valid index (there are 6),
+    // and the failed-attempt counter must not be a leftover from a different run.
+    for (unsigned i = 0; i < MAX_PROFILES; i++) {
+        prof.name[i][15] = 0;
+        if (prof.color[i] >= 6) prof.color[i] = (unsigned char)(i % 6);
+    }
+    if (prof.last >= prof.count) prof.last = 0;
 }
 static void prof_remove(int idx) {
     for (int i = idx; i + 1 < (int)prof.count; i++) {
