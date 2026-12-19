@@ -5,6 +5,14 @@
 ;   0x5F34  BIOS drive number (0x80 = first disk)   0x5F38  result: AH from the BIOS      0x5F3C  1 if the carry flag was set
 ; The data itself goes through the "bounce buffer" at 0x1000 (the packet points there).
 [org 0x7000]
+; NX: this page (0x7000) is mapped read-only + executable. Everything this code WRITES lives in the request page (not executable):
+idt_save equ 0x5F50      ; 6 bytes
+gdt_save equ 0x5F58      ; 6 bytes
+esp_save equ 0x5F60
+cr0_save equ 0x5F64
+cr4_save equ 0x5F68
+mask1    equ 0x5F6C
+mask2    equ 0x5F6D
 [bits 32]
 entry32:
     pushad
@@ -17,6 +25,10 @@ entry32:
     mov [cr0_save], eax          ; remember the paging state: real mode needs paging OFF
     and eax, 0x7FFFFFFF
     mov cr0, eax                 ; (the kernel identity-maps memory, so this code keeps running)
+    mov eax, cr4
+    mov [cr4_save], eax          ; PAE paging (NX) is a CR4 setting: remember it, switch it off while we are in real mode
+    and eax, 0xFFFFFFDF
+    mov cr4, eax
     in al, 0x21
     mov [mask1], al
     in al, 0xA1
@@ -116,6 +128,8 @@ pm32:
     mov fs, ax
     mov gs, ax
     mov ss, ax
+    mov eax, [cr4_save]
+    mov cr4, eax                 ; PAE bit back first (it must be set before paging is switched on)
     mov eax, [cr0_save]
     mov cr0, eax                 ; paging back on if the kernel had it on (CR3 was never touched)
     mov esp, [esp_save]
@@ -134,11 +148,3 @@ gdtr:   dw 39
         dd gdt
 ridt:   dw 0x3FF
         dd 0
-idt_save: dw 0
-          dd 0
-esp_save: dd 0
-cr0_save: dd 0
-gdt_save: dw 0
-          dd 0
-mask1: db 0
-mask2: db 0

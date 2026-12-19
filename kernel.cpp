@@ -1,4 +1,5 @@
 #include "sbx.h"
+#include "sbx_layout.h"            // written by build.sh: where the renderer's program code ends (SB_TEXT_END)
 #include "api.h"
 #include "gfx.h"
 #include "gfx_text.h"
@@ -1793,6 +1794,26 @@ extern "C" char etext[];                        // end of the kernel's code (lin
 #define PAGE_DIR_K 0x3FB000u            // kernel-only page directory (always on); kernel_sec.asm knows this address
 #define PT0_K      0x3FC000u
 #define PAGE_DIR_SB 0x3FD000u           // page directory used while the browser renderer runs (see gfx_sandbox.cpp)
+// Which page tables are in use. The asm code (kernel_sec.asm) and gfx_sandbox.cpp read these. Start: the old 4 MB-page tables.
+// If the CPU has PAE + NX, build_page_tables() switches all three to the new tables (64-bit entries with the "no execute" bit).
+extern "C" unsigned int g_cr3_k, g_cr3_u, g_cr3_s, g_pae_on, g_nx_on;
+unsigned int g_cr3_k = PAGE_DIR_K, g_cr3_u = PAGE_DIR_ADDR, g_cr3_s = PAGE_DIR_SB, g_pae_on = 0, g_nx_on = 0;
+// The PAE tables live in free memory (the heap starts at 0x500000, the user window ends at 0x420000). 13 pages of 4 KB:
+#define PAE_BASE   0x440000u
+#define PAE_PDPT_U (PAE_BASE + 0x0000)  // top level (4 entries) of the program tables / sandbox tables / kernel tables
+#define PAE_PDPT_S (PAE_BASE + 0x1000)
+#define PAE_PDPT_K (PAE_BASE + 0x2000)
+#define PAE_PD0_U  (PAE_BASE + 0x3000)  // first GB (2 MB pages), one per table set
+#define PAE_PD0_S  (PAE_BASE + 0x4000)
+#define PAE_PD0_K  (PAE_BASE + 0x5000)
+#define PAE_PD1    (PAE_BASE + 0x6000)  // 1-2 GB, 2-3 GB, 3-4 GB: the same for everybody
+#define PAE_PD2    (PAE_BASE + 0x7000)
+#define PAE_PD3    (PAE_BASE + 0x8000)
+#define PAE_PT_A   (PAE_BASE + 0x9000)  // 0-2 MB in 4 KB pages (shared)
+#define PAE_PT_B   (PAE_BASE + 0xA000)  // 2-4 MB (shared): kernel code is here
+#define PAE_PT_UW  (PAE_BASE + 0xB000)  // 4-6 MB (program tables only): the user window
+#define PAE_PT_SB  (PAE_BASE + 0xC000)  // 64-66 MB (sandbox tables only): start of the renderer box (its code)
+#define PAE_NX     0x80000000u          // bit 63 of an entry = bit 31 of its upper half
 extern "C" void syscall_stub();
 extern "C" unsigned int isr_table[32];
 
@@ -1865,6 +1886,104 @@ static void build_page_tables() {
         if (i >= 32) pdk[i] |= 0x18;
     }
 }
+static void build_pae_tables();
+static bool cpu_has_pae_nx();
+
+// Does the CPU have PAE (64-bit page table entries) and NX (the "no execute" bit)?
+static bool cpu_has_pae_nx() {
+    unsigned int a, b, c, d;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    if (a < 1) return false;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    if (!(d & (1u << 6))) return false;                  // CPUID.1:EDX bit 6 = PAE
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u));
+    if (a < 0x80000001u) return false;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001u));
+    return (d & (1u << 20)) != 0;                        // CPUID.80000001:EDX bit 20 = NX
+}
+
+// An entry is two 32-bit halves: low = address + flags (1 present, 2 writable, 4 user, 8/0x10 no cache, 0x80 big 2 MB page),
+// high = bit 31 is NX. Every page is NOT executable unless a rule below says so.
+static void pae_put(unsigned int* table, unsigned int index, unsigned int lo, unsigned int hi) {
+    table[index * 2] = lo;
+    table[index * 2 + 1] = hi;
+}
+
+// The first GB: entries 0 and 1 point to 4 KB page tables (low memory and the kernel), the rest are plain 2 MB pages.
+static void pae_fill_pd0(unsigned int* pd) {
+    pae_put(pd, 0, PAE_PT_A | 0x03, 0);
+    pae_put(pd, 1, PAE_PT_B | 0x03, 0);
+    for (unsigned int e = 2; e < 512; e++) {
+        unsigned int a = e << 21;
+        unsigned int lo = a | 0x83;                      // 2 MB page, identity, present + writable, supervisor only
+        if (a >= 0x8000000u) lo |= 0x18;                 // above 128 MB (screen memory, hardware): do not cache
+        pae_put(pd, e, lo, PAE_NX);
+    }
+}
+
+static void build_pae_tables() {
+    unsigned int* base = (unsigned int*)PAE_BASE;
+    for (unsigned int i = 0; i < 13 * 1024; i++) base[i] = 0;
+    unsigned int text_lo = 0x210000u, text_hi = (((unsigned int)etext) + 0xFFFu) & ~0xFFFu;
+    // 0-2 MB: page 0 stays unmapped (NULL pointer = fault). Only 0x7000 (the BIOS disk helper) may run code, and it is read-only.
+    unsigned int* ta = (unsigned int*)PAE_PT_A;
+    for (unsigned int i = 1; i < 512; i++) {
+        unsigned int a = i << 12;
+        if (a == 0x7000u) pae_put(ta, i, a | 0x01, 0);
+        else pae_put(ta, i, a | 0x03, PAE_NX);
+    }
+    // 2-4 MB: the kernel's code is read-only + executable, everything else (data, stack, tables, programs) is NOT executable.
+    unsigned int* tb = (unsigned int*)PAE_PT_B;
+    for (unsigned int i = 0; i < 512; i++) {
+        unsigned int a = 0x200000u + (i << 12);
+        if (a >= text_lo && a < text_hi) pae_put(tb, i, a | 0x01, 0);
+        else pae_put(tb, i, a | 0x03, PAE_NX);
+    }
+    // 4-6 MB (program tables): the first page of the user window holds the program's code: user, read-only, executable.
+    // The other pages of the window (data, stack) are user, writable, NOT executable. Everything else here: supervisor only.
+    unsigned int* tu = (unsigned int*)PAE_PT_UW;
+    for (unsigned int i = 0; i < 512; i++) {
+        unsigned int a = 0x400000u + (i << 12);
+        if (i == 0) pae_put(tu, i, a | 0x05, 0);
+        else if (i < (USER_END - USER_BASE) / 4096) pae_put(tu, i, a | 0x07, PAE_NX);
+        else pae_put(tu, i, a | 0x03, PAE_NX);
+    }
+    // 64-66 MB (sandbox tables): the renderer's program code is user + read-only + executable, all its data user + writable + NOT executable.
+    unsigned int* ts = (unsigned int*)PAE_PT_SB;
+    unsigned int rt_hi = (SB_TEXT_END + 0xFFFu) & ~0xFFFu;
+    for (unsigned int i = 0; i < 512; i++) {
+        unsigned int a = SB_BASE + (i << 12);
+        if (a < rt_hi) pae_put(ts, i, a | 0x05, 0);
+        else pae_put(ts, i, a | 0x07, PAE_NX);
+    }
+    // 1 GB .. 4 GB: plain, shared by all table sets
+    unsigned int* hi_pd[3] = { (unsigned int*)PAE_PD1, (unsigned int*)PAE_PD2, (unsigned int*)PAE_PD3 };
+    for (unsigned int g = 0; g < 3; g++) {
+        for (unsigned int e = 0; e < 512; e++) {
+            unsigned int a = ((g + 1) << 30) + (e << 21);
+            pae_put(hi_pd[g], e, a | 0x9B, PAE_NX);      // 2 MB page, present + writable, no cache
+        }
+    }
+    unsigned int* pdu = (unsigned int*)PAE_PD0_U;
+    unsigned int* pds = (unsigned int*)PAE_PD0_S;
+    unsigned int* pdk = (unsigned int*)PAE_PD0_K;
+    pae_fill_pd0(pdu); pae_fill_pd0(pds); pae_fill_pd0(pdk);
+    pae_put(pdu, 2, PAE_PT_UW | 0x07, 0);                // 4-6 MB: the user window (the entry needs the user bit too)
+    for (unsigned int e = SB_BASE >> 21; e < (SB_END >> 21); e++) {   // the renderer's 24 MB box: user memory in the sandbox tables
+        if (e == (SB_BASE >> 21)) pae_put(pds, e, PAE_PT_SB | 0x07, 0);
+        else pae_put(pds, e, (e << 21) | 0x87, PAE_NX);
+    }
+    unsigned int* top[3] = { (unsigned int*)PAE_PDPT_U, (unsigned int*)PAE_PDPT_S, (unsigned int*)PAE_PDPT_K };
+    unsigned int first[3] = { PAE_PD0_U, PAE_PD0_S, PAE_PD0_K };
+    for (unsigned int t = 0; t < 3; t++) {
+        pae_put(top[t], 0, first[t] | 0x01, 0);
+        pae_put(top[t], 1, PAE_PD1 | 0x01, 0);
+        pae_put(top[t], 2, PAE_PD2 | 0x01, 0);
+        pae_put(top[t], 3, PAE_PD3 | 0x01, 0);
+    }
+    g_cr3_u = PAE_PDPT_U; g_cr3_s = PAE_PDPT_S; g_cr3_k = PAE_PDPT_K;
+    g_pae_on = 1; g_nx_on = 1;
+}
 
 // ---- "XIE STOP" screen: instead of rebooting silently, say WHAT went wrong (so it can be fixed), then wait for a key and restart.
 static void hex8(char* d, unsigned int v) { const char* h = "0123456789ABCDEF"; for (int i = 0; i < 8; i++) d[i] = h[(v >> (28 - i * 4)) & 15]; d[8] = 0; }
@@ -1936,6 +2055,7 @@ void init_security() {
         : : "m"(g_gdt_ptr) : "ax", "memory");
     asm volatile ("ltr %%ax" : : "a"((unsigned short)0x28));
     build_page_tables();
+    if (cpu_has_pae_nx()) build_pae_tables();             // NX: data can no longer be run as code
     for (int i = 0; i < 32; i++) {
         idt_gate(i, isr_table[i], 0x8E);                 // CPU exceptions: ring 0 only
     }
@@ -1983,21 +2103,26 @@ static void kill_user(const char* why, unsigned int eip, bool with_addr, unsigne
 extern "C" void sbx_crash(const char* why, unsigned int eip, unsigned int addr);
 extern "C" void sbx_syscall(unsigned int* regs);
 extern volatile bool g_sbx_active;
+static const char* fault_name(unsigned int vec, unsigned int err) {
+    if (vec == 14 && (err & 16)) return "tried to RUN code it may not run (NX)";   // error code bit 4 = the fault was an instruction fetch
+    return exception_names[vec & 31];
+}
+
 extern "C" void exception_handler(unsigned int* regs) {
     unsigned int vec = regs[8], err = regs[9], eip = regs[10], cs = regs[11];
     if ((cs & 3) == 3 && g_sbx_active) {                  // the browser renderer broke a rule: stop only the renderer
         unsigned int cr2 = 0;
         if (vec == 14) asm volatile ("mov %%cr2, %0" : "=r"(cr2));
-        sbx_crash(exception_names[vec & 31], eip, cr2);
+        sbx_crash(fault_name(vec, err), eip, cr2);
     }
     if ((cs & 3) == 3 && g_user_running) {
         unsigned int cr2 = 0;
         if (vec == 14) {
             asm volatile ("mov %%cr2, %0" : "=r"(cr2));
         }
-        kill_user(exception_names[vec & 31], eip, vec == 14, cr2, err);
+        kill_user(fault_name(vec, err), eip, vec == 14, cr2, err);
     }
-    { unsigned int cr2 = 0; asm volatile ("mov %%cr2, %0" : "=r"(cr2)); stop_screen(exception_names[vec & 31], eip, vec == 14 ? cr2 : err, vec); }   // a fault inside the kernel itself
+    { unsigned int cr2 = 0; asm volatile ("mov %%cr2, %0" : "=r"(cr2)); stop_screen(fault_name(vec, err), eip, vec == 14 ? cr2 : err, vec); }   // a fault inside the kernel itself
 }
 
 static bool user_range_ok(unsigned int p, unsigned int len) {
@@ -2074,7 +2199,7 @@ void run_program(Terminal& term, const char* name) {
     g_prog_name = program_names[slot];
     g_user_shadow = (void*)text_buf;
     g_user_running = true;
-    enter_user(USER_BASE, USER_END - 16, PAGE_DIR_ADDR);                        // returns when the program exits or is killed
+    enter_user(USER_BASE, USER_END - 16, g_cr3_u);                        // returns when the program exits or is killed
     g_user_running = false;
 }
 
@@ -2841,12 +2966,14 @@ void run_command(Terminal& term, const char* command) {
         term.print(" [on ] log-on passwords: Argon2id + salt + lockout\n");
         term.print(" [on ] kernel stack canary (random each boot)\n");
         term.print(" [on ] paging: kernel code read-only, NULL page unmapped\n");
+        term.print(g_nx_on ? " [on ] NX: data and stacks can not be run as code (PAE paging)\n" : " [off] NX: this CPU has no PAE/NX\n");
         term.print(" [on ] Terminal programs run in ring 3 (sandbox)\n");
         term.print(" [on ] encrypted files: lock / unlock\n");
         term.print(net_up() ? " [on ] network: online (DHCP)\n" : " [off] network: offline\n");
         term.print(" [off] GUI apps still run in ring 0 (no sandbox for them yet)\n");
-        term.print(" [off] no TLS: https:// is refused, http:// is NOT encrypted\n");
-        term.print(" [off] no VPN, no firewall, no whole-disk encryption\n");
+        term.print(" [on ] TLS 1.3: https:// sites are checked, http:// is NOT encrypted\n");
+        term.print(" [on ] firewall: no listeners, no ping, bogus packets dropped\n");
+        term.print(" [off] no VPN, no whole-disk encryption\n");
         term.print("See docs/security.md for details.\n");
     } else if (starts_with(command, "lock ")) {
         vault_cmd(term, true, command + 5);

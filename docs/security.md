@@ -16,7 +16,7 @@ Honest status, December 2026. Nothing here is "unhackable". This is a hobby OS: 
 
 ## NOT built yet (be honest with yourself about these)
 * **Most GUI apps run in ring 0.** The part of the browser that reads web pages now runs in ring 3 (see "Browser sandbox"), but the windows, editor and other apps still run in ring 0. Moving them needs a full drawing/system-call API.
-* **No NX / ASLR.** 32-bit non-PAE paging has no "no-execute" bit; code addresses are fixed.
+* **No ASLR.** Code addresses are fixed. (NX is built: see "NX" below. It needs a CPU with PAE + NX; every PC since about 2005 has it. Without it XIE falls back to the older paging and says so in `security`.)
 * **TLS is limited.** `https://` works (TLS 1.3, ChaCha20-Poly1305 only), but servers that only offer older TLS or AES-GCM are refused, there is no revocation checking, and the TLS code runs in ring 0 (it is fuzzed, see below).
 * **No VPN.** (There is a firewall: see below.)
 * **Disk is not encrypted as a whole.** Only files you `lock`. `lock` deletes the original, but FAT does not wipe the old bytes.
@@ -24,12 +24,12 @@ Honest status, December 2026. Nothing here is "unhackable". This is a hobby OS: 
 * Real-PC USB boot is still untested on hardware.
 
 ## Next steps, in order of value
-1. VPN (WireGuard-style). 2. PAE + NX. 3. Other GUI apps in ring 3. 4. Whole-drive encryption. 5. More TLS ciphers (AES-GCM) if sites need them.
+1. VPN (WireGuard-style). 2. 64-bit decision. 3. Other GUI apps in ring 3. 4. Whole-drive encryption. 5. More TLS ciphers (AES-GCM) if sites need them.
 
 ## Fuzz testing (December 2026)
 Parsers for untrusted data were fuzzed on a PC build with AddressSanitizer + UBSan: PNG (1M+ runs), JPEG, URLs, HTTP responses, HTML, network packets (ARP/IP/ICMP/UDP/DHCP/DNS/TCP) and FAT32 volumes.
 Found and fixed: 3 memory-safety bugs in the JPEG decoder (bad Huffman tables, bad marker lengths, oversize DC values), a hang on a corrupt FAT32 volume (now the volume geometry is checked at mount), and integer-overflow checks in the BMP loaders.
-This lowers risk. It does not make XIE unbreakable: no OS is. Still missing: VPN, GUI apps in ring 3, NX/PAE.
+This lowers risk. It does not make XIE unbreakable: no OS is. Still missing: VPN, GUI apps in ring 3, ASLR.
 
 ## Browser attack testing (December 2026)
 `tools/evilweb.py` is a deliberately hostile web server (run it on the PC, then open `http://10.0.2.2:8080/<page>` in XIE's Web app inside QEMU).
@@ -42,7 +42,7 @@ Already safe: redirect loops stop after 5 hops, `file://` and `javascript:` redi
 ## Checked against "Top 10 issues with newer operating systems"
 | # | Issue | XIE |
 |---|-------|-----|
-| 1 | Security vulnerabilities | Fuzzed parsers, stack canary, read-only kernel, Argon2id log-on, encrypted vault. Not unbreakable: GUI apps still run in ring 0, no NX/ASLR, TLS only 1.3. |
+| 1 | Security vulnerabilities | Fuzzed parsers, stack canary, read-only kernel, Argon2id log-on, encrypted vault. Not unbreakable: GUI apps still run in ring 0, NX is on but there is no ASLR, TLS only 1.3. |
 | 2 | Privacy | No telemetry. Measured with a packet capture: in 80 seconds of use (log-on, Assistant chat) the only traffic was 2 DHCP requests to get an address. Not even DNS. |
 | 3 | Performance | No background services. The only periodic work is a clock tick, network polling and the music visualizer (20 times a second while a song plays). |
 | 4 | Compatibility | Honest weak spot: XIE runs only its own apps. By design, nothing old can break. |
@@ -112,3 +112,27 @@ After every attack the next normal page loaded and the OS stayed responsive. The
 | Fuzzing with ASan/UBSan: 300,000 mutated certificates, 48,000 handshakes against a fake server that does the real key exchange and sends mutated encrypted messages | `tools/tls_fuzz.cpp` | no crash, no leak |
 | Inside XIE (QEMU) against local HTTPS servers with a test authority: good page with green lock; wrong name, expired, untrusted authority, TLS 1.2-only server and a cut-off page are all refused with a clear message | test build only | all pass |
 
+## NX: data can not be run as code (December 2026)
+**What:** XIE now uses PAE paging (64-bit page table entries) and turns on the CPU's NX ("no execute") bit. Every page is marked not-executable unless it is on this short list:
+* the kernel's own code (read-only + executable),
+* the 4 KB page of the BIOS disk helper at 0x7000 (read-only + executable; its working variables moved to a data page),
+* the first page of a Terminal program's window (its code: read-only + executable for ring 3),
+* the page-reader's code pages inside its box (read-only + executable for ring 3; the end of the code is written into `sbx_layout.h` by `build.sh`, which also refuses to build if data would share a code page).
+
+Stacks, the heap, downloaded pages, pictures, program data and the page tables themselves can no longer be executed, and no page is both writable and executable. So a bug that lets an attacker write bytes into memory no longer lets them run those bytes.
+
+**How it is tested (QEMU):**
+| Test | Result |
+|---|---|
+| Terminal program runs code from its stack | stopped: "tried to RUN code it may not run (NX)" |
+| Terminal program runs code from its data pages | stopped (NX) |
+| Terminal program changes its own code | stopped (write to a read-only page) |
+| the 8 older evil-program attacks | still stopped |
+| Page reader runs code from its stack / heap | stopped, renderer restarts |
+| Page reader changes its own code | stopped |
+| Page reader reads the new page tables | stopped |
+| the 11 older sandbox attacks | all still stopped, normal pages load afterwards |
+| BIOS disk helper (boot from a USB-style image) | still works (AH=0, no carry) with PAE on |
+| normal browsing, pictures, hello / countdown / guess programs | pixel-identical to before |
+
+**Limits:** the kernel itself is still one big ring-0 program (NX stops injected code, not bugs that re-use existing kernel code: that needs ASLR and a smaller kernel). The page tables are writable by the kernel (read-only tables are a later step).

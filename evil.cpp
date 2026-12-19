@@ -9,6 +9,8 @@ extern "C" void program_main(API* api) {
     api->print(" 3 cli (stop interrupts) 4 hlt (stop the CPU)\n");
     api->print(" 5 read keyboard port    6 jump into the kernel\n");
     api->print(" 7 bad pointer to print  8 write past my memory\n");
+    api->print(" a run code from stack   b run code from data\n");
+    api->print(" c change my own code\n");
     char k = api->read_key();
     api->print("Trying it...\n");
     if (k == '1') {
@@ -29,6 +31,14 @@ extern "C" void program_main(API* api) {
         api->print((const char*)0x210000);
     } else if (k == '8') {
         *(volatile unsigned int*)0x420000 = 1;
+    } else if (k == 'a') {
+        volatile unsigned char code[4] = { 0xC3, 0x90, 0x90, 0x90 };   // a single "ret" instruction, written as DATA on the stack
+        ((void (*)())code)();
+    } else if (k == 'b') {
+        *(volatile unsigned char*)0x401000 = 0xC3;                     // the same "ret", written into the program's data pages
+        ((void (*)())0x401000)();
+    } else if (k == 'c') {
+        *(volatile unsigned char*)0x400000 = 0x90;                     // overwrite the first instruction of my own code
     }
     api->print("The attack WORKED. (this must never be printed)\n");
 }

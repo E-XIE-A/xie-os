@@ -20,7 +20,7 @@ const unsigned char* gfx_font_bits(unsigned char ch);
 extern "C" const unsigned char _binary_renderer_bin_start[];
 extern "C" const unsigned char _binary_renderer_bin_end[];
 
-#define PAGE_DIR_SB 0x3FD000u
+extern "C" unsigned int g_cr3_s;       // the sandbox page tables (kernel.cpp builds them)
 
 volatile bool g_sbx_active = false;                 // true while the renderer (ring 3) is running
 volatile unsigned int g_sbx_cpu = 0;                // ticks of ring 3 time used by the current command
@@ -128,7 +128,7 @@ static int sbx_call(unsigned int cmd) {
     unsigned int g = 0; crypto_random(&g, sizeof(g)); m->guard = g & ~0xFFu;      // new stack canary every call (low byte 0: string overflows cannot copy it)
     g_sbx_cpu = 0;
     g_sbx_active = true;
-    int rc = enter_user(SB_BASE, SB_STACK_TOP, PAGE_DIR_SB);
+    int rc = enter_user(SB_BASE, SB_STACK_TOP, g_cr3_s);
     g_sbx_active = false;
     if (rc != 0) { g_alive = false; g_have_page = false; return -1; }                  // stopped (crash, rule broken, watchdog, canary)
     return m->ret;

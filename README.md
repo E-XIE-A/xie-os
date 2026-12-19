@@ -74,7 +74,7 @@ Built by the XIE author with Claude (Anthropic). Source link in the in-OS About 
 ## Security and boot update
 * Two-stage boot loader that loads the kernel above 1 MB (`docs/boot.md`): room to grow to about 1 MB.
 * Log-on passwords are Argon2id with salts and a lockout; profiles also live on the data drive so USB-only boots keep them.
-* Kernel hardening: stack canary, always-on paging, read-only kernel code, unmapped NULL page.
+* Kernel hardening: stack canary, always-on paging, read-only kernel code, unmapped NULL page, NX (PAE paging: data and stacks can not be run as code).
 * Terminal commands `lock <path>` / `unlock <path>` encrypt and decrypt files with a password.
 * The Web app loads `https://` pages with XIE's own TLS 1.3 client (certificate and site name always checked, no click-through) and plain `http://` pages after a warning.
 * Read `docs/security.md` for the honest list of what is and is not protected.

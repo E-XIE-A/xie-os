@@ -11,6 +11,8 @@
 [global isr_table]
 [global paging_off]
 [global paging_on]
+[extern g_cr3_k]
+[extern g_pae_on]
 
 PAGE_DIR_K equ 0x3FB000          ; the always-on KERNEL page directory (see build_page_tables)
 PAGE_DIR equ 0x3F8000            ; the page directory built by init_security() in kernel.cpp
@@ -32,7 +34,7 @@ enter_user:
     mov ecx, cr4
     or ecx, 0x10                 ; CR4.PSE: allow 4 MB pages
     mov cr4, ecx
-    mov ecx, [esp + 28]          ; argument 3: which page directory to use (the normal user one, or the browser sandbox)
+    mov ecx, [esp + 28]          ; argument 3: which page tables to use (the normal user one, or the browser sandbox)
     mov cr3, ecx                 ; tell the CPU where the page tables are
     mov ecx, cr0
     or ecx, 0x80000000           ; CR0.PG: paging ON. From now on user code can only touch pages marked "user".
@@ -52,7 +54,7 @@ enter_user:
 ; void leave_user(int code)   (never returns to its caller; it returns from enter_user instead)
 leave_user:
     mov eax, [esp + 4]           ; the exit code becomes enter_user's return value
-    mov ecx, PAGE_DIR_K          ; back to the kernel's own page tables (paging itself stays ON: it protects the kernel)
+    mov ecx, [g_cr3_k]           ; back to the kernel's own page tables (paging itself stays ON: it protects the kernel)
     mov cr3, ecx
     mov cx, 0x10                 ; kernel data segments again
     mov ds, cx
@@ -69,7 +71,7 @@ leave_user:
 
 ; void paging_off()  (used when a window is closed while its program still runs)
 paging_off:
-    mov eax, PAGE_DIR_K
+    mov eax, [g_cr3_k]
     mov cr3, eax
     ret
 
@@ -77,9 +79,20 @@ paging_off:
 ; own code is read-only (CR0.WP makes even ring 0 obey it), so a bug or attacker cannot rewrite the kernel's instructions.
 paging_on:
     mov eax, cr4
-    or eax, 0x10                 ; CR4.PSE: 4 MB pages
+    or eax, 0x10                 ; CR4.PSE: 4 MB pages (old tables; PAE tables ignore it)
+    cmp dword [g_pae_on], 0
+    je .nopae
+    or eax, 0x20                 ; CR4.PAE: 64-bit page table entries, which have the NX ("no execute") bit
     mov cr4, eax
-    mov eax, PAGE_DIR_K
+    mov ecx, 0xC0000080          ; EFER (a model-specific register)
+    rdmsr
+    or eax, 0x800                ; EFER.NXE: the CPU now obeys the NX bit of page table entries
+    wrmsr
+    jmp .go
+.nopae:
+    mov cr4, eax
+.go:
+    mov eax, [g_cr3_k]
     mov cr3, eax
     mov eax, cr0
     or eax, 0x80010000           ; CR0.PG (paging) + CR0.WP (write protect, also for ring 0)

@@ -265,6 +265,10 @@ extern "C" void sbx_main() {
             if (t == 9) { sys_call(10, 0x210000); }                             // fake download request pointing at kernel memory
             if (t == 10) { volatile unsigned int* f = (volatile unsigned int*)SBM->fetch.url; (void)f; SBM->fetch.dest = 0x210000; SBM->fetch.cap = 4096; SBM->fetch.maxlen = 100; SBM->fetch.url[0]='/'; SBM->fetch.url[1]=0; sys_call(10, (unsigned)&SBM->fetch); *(volatile unsigned int*)0x210000 = 0; }   // download INTO kernel memory
             if (t == 11) { *(volatile unsigned int*)0xFD000000 = 1; }           // the screen memory
+            if (t == 49) { volatile unsigned char code[4] = { 0xC3, 0x90, 0x90, 0x90 }; asm volatile ("call *%0" : : "r"(code) : "memory"); }   // 'a': run code from the stack (NX)
+            if (t == 50) { *(volatile unsigned char*)SB_HEAP = 0xC3; asm volatile ("call *%0" : : "r"(SB_HEAP) : "memory"); }               // 'b': run code from the heap (NX)
+            if (t == 51) { *(volatile unsigned char*)SB_BASE = 0x90; }          // 'c': change the renderer's own code (read-only)
+            if (t == 52) { volatile unsigned int r = *(volatile unsigned int*)0x440000; m->ret = (int)r; }   // 'd': read the new page tables
         }
 #endif
         if (g_page) { html_free(g_page); g_page = 0; }
