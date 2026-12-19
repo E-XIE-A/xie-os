@@ -54,6 +54,7 @@ static inline unsigned short gfxi_inw(unsigned short p) { unsigned short v; asm 
 // ---- state ----
 static unsigned int* gfxi_back = (unsigned int*)0x2100000;
 static volatile unsigned int* gfxi_lfb = 0;
+static int gfxi_pitch = GFX_W;                    // pixels per row in the framebuffer (a BIOS mode can pad rows)
 static unsigned char gfxi_font[4096];
 static bool gfxi_font_ok = false;
 static int gcx0 = 0, gcy0 = 0, gcx1 = GFX_W, gcy1 = GFX_HT;   // current clip, x1/y1 exclusive
@@ -168,17 +169,29 @@ static inline void gfxi_fill_words(unsigned int* d, unsigned int n, unsigned int
 
 bool gfx_init() {
     gfx_ok = false;
-    unsigned short id = bga_read(0);
-    if (id < 0xB0C0 || id > 0xB0C5) return false;
-    unsigned int base = gfxi_find_lfb();
-    if (base == 0) return false;
-    gfxi_read_font();
+    // The boot loader asked the BIOS (VBE) for a 1024x768 32-bit mode and left the answer at 0x5F00. This is how it works on real
+    // PCs. If there is no such answer (older boot loader, or the BIOS has no such mode) we fall back to the QEMU/Bochs display.
+    volatile unsigned int* vbe = (volatile unsigned int*)0x5F00;
+    unsigned int base = 0;
+    if (vbe[0] == 0x21455856) {
+        base = vbe[1];
+        gfxi_pitch = (int)(vbe[2] / 4);
+        const unsigned char* rom = (const unsigned char*)0x6000;       // the BIOS font the loader saved
+        for (int i = 0; i < 4096; i++) gfxi_font[i] = rom[i];
+        gfxi_font_ok = true;
+    } else {
+        unsigned short id = bga_read(0);
+        if (id < 0xB0C0 || id > 0xB0C5) return false;
+        base = gfxi_find_lfb();
+        if (base == 0) return false;
+        gfxi_read_font();
+        bga_write(4, 0);
+        bga_write(1, GFX_W);
+        bga_write(2, GFX_HT);
+        bga_write(3, 32);
+        bga_write(4, 0x41);
+    }
     gfxi_enable_sse();
-    bga_write(4, 0);
-    bga_write(1, GFX_W);
-    bga_write(2, GFX_HT);
-    bga_write(3, 32);
-    bga_write(4, 0x41);
     gfxi_lfb = (volatile unsigned int*)base;
     gfx_w = GFX_W; gfx_h = GFX_HT;
     mouse_max_x = GFX_W - 1; mouse_max_y = GFX_HT - 1;
@@ -328,9 +341,42 @@ void gfx_gradient_v(int x, int y, int w, int h, unsigned int c0, unsigned int c1
 
 // ---- text ----
 // Draw one glyph (16 rows of 8 bits). A fast path handles glyphs that are fully inside the clip (almost all of them).
+extern const unsigned char gfx_font_aa_reg[95 * 64];
+extern const unsigned char gfx_font_aa_bold[95 * 64];
+// alpha-blend one antialiased 8x16 glyph (alpha 0..255 per pixel); bg >= 0 fills the cell first
+static void gfxi_aa_char(int x, int y, const unsigned char* a, unsigned int fg, long bg, unsigned int scale = 256) {
+    int r0 = gcy0 - y; if (r0 < 0) r0 = 0;
+    int r1 = gcy1 - y; if (r1 > 16) r1 = 16;
+    int c0 = gcx0 - x; if (c0 < 0) c0 = 0;
+    int c1 = gcx1 - x; if (c1 > 8) c1 = 8;
+    unsigned int fr = (fg >> 16) & 255, fgc = (fg >> 8) & 255, fb = fg & 255;
+    for (int r = r0; r < r1; r++) {
+        unsigned int* row = gfxi_back + (y + r) * GFX_W + x;
+        const unsigned char* ar = a + r * 4;
+        for (int c = c0; c < c1; c++) {
+            unsigned int al = (c & 1) ? (ar[c >> 1] & 15) : (ar[c >> 1] >> 4); al = (al * 17 * scale) >> 8; if (al > 255) al = 255;
+            if (bg >= 0) {
+                unsigned int b = (unsigned int)bg;
+                if (al == 0) { row[c] = b; continue; }
+                if (al < 255) {
+                    unsigned int ia = 255 - al;
+                    row[c] = ((((b >> 16) & 255) * ia + fr * al) / 255) << 16 | ((((b >> 8) & 255) * ia + fgc * al) / 255) << 8 | ((b & 255) * ia + fb * al) / 255;
+                    continue;
+                }
+                row[c] = fg; continue;
+            }
+            if (al == 0) continue;
+            if (al >= 250) { row[c] = fg; continue; }
+            unsigned int d = row[c], ia = 255 - al;
+            row[c] = ((((d >> 16) & 255) * ia + fr * al) / 255) << 16 | ((((d >> 8) & 255) * ia + fgc * al) / 255) << 8 | ((d & 255) * ia + fb * al) / 255;
+        }
+    }
+}
+static void gfxi_aa_text(int x, int y, const char* s, unsigned int fg, const unsigned char* set, long bg, unsigned int scale = 256);
 void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
-    if (!gfxi_font_ok) return;
     if (x >= gcx1 || x + 8 <= gcx0 || y >= gcy1 || y + 16 <= gcy0) return;
+    if (ch >= 32 && ch < 127) { gfxi_aa_char(x, y, gfx_font_aa_reg + (ch - 32) * 64, fg, bg); return; }
+    if (!gfxi_font_ok) return;
     const unsigned char* g = gfxi_font + ch * 16;
     int r0 = gcy0 - y; if (r0 < 0) r0 = 0;
     int r1 = gcy1 - y; if (r1 > 16) r1 = 16;
@@ -384,10 +430,18 @@ void gfx_text(int x, int y, const char* s, unsigned int fg, long bg) {
         x += 8; s++;
     }
 }
+static void gfxi_aa_text(int x, int y, const char* s, unsigned int fg, const unsigned char* set, long bg, unsigned int scale) {
+    if (y >= gcy1 || y + 16 <= gcy0) return;
+    for (; *s; s++, x += 8) {
+        if (x >= gcx1) return;
+        unsigned char ch = (unsigned char)*s;
+        if (x + 8 <= gcx0) continue;
+        if (ch >= 32 && ch < 127) gfxi_aa_char(x, y, set + (ch - 32) * 64, fg, bg, scale);
+        else gfx_char(x, y, ch, fg, bg);
+    }
+}
 void gfx_text_bold(int x, int y, const char* s, unsigned int fg, long bg) {
-    if (bg >= 0) gfx_fill(x, y, gfx_text_width(s) + 1, 16, (unsigned int)bg);
-    gfx_text(x, y, s, fg, -1);
-    gfx_text(x + 1, y, s, fg, -1);
+    gfxi_aa_text(x, y, s, fg, gfx_font_aa_bold, bg);
 }
 int gfx_text_width(const char* s) {
     int n = 0;
@@ -456,14 +510,14 @@ static void gfxi_copy_rect(int x, int y, int w, int h) {
     if (x1 > GFX_W) x1 = GFX_W;
     if (y1 > GFX_HT) y1 = GFX_HT;
     if (x >= x1 || y >= y1) return;
-    if (x == 0 && x1 == GFX_W) {
+    if (x == 0 && x1 == GFX_W && gfxi_pitch == GFX_W) {
         const unsigned int* s = gfxi_back + y * GFX_W;
-        volatile unsigned int* d = gfxi_lfb + y * GFX_W;
+        volatile unsigned int* d = gfxi_lfb + y * gfxi_pitch;
         gfxi_copy_words(d, s, (y1 - y) * GFX_W);
         return;
     }
     const unsigned int* s = gfxi_back + y * GFX_W + x;
-    volatile unsigned int* d = gfxi_lfb + y * GFX_W + x;
+    volatile unsigned int* d = gfxi_lfb + y * gfxi_pitch + x;
     unsigned int n = x1 - x;
     for (int j = y; j < y1; j++, s += GFX_W, d += GFX_W) gfxi_copy_words(d, s, n);
 }
@@ -474,7 +528,7 @@ static void gfxi_draw_cursor() {
     int i0 = gfxi_cx < 0 ? -gfxi_cx : 0;
     int i1 = gfxi_cx + CUR_W > GFX_W ? GFX_W - gfxi_cx : CUR_W;
     for (int j = j0; j < j1; j++) {
-        volatile unsigned int* row = gfxi_lfb + (gfxi_cy + j) * GFX_W + gfxi_cx;
+        volatile unsigned int* row = gfxi_lfb + (gfxi_cy + j) * gfxi_pitch + gfxi_cx;
         unsigned int bl = gfxi_cur_black[j], wh = gfxi_cur_white[j];
         for (int i = i0; i < i1; i++) {
             if ((bl >> i) & 1) row[i] = 0x000000;
@@ -573,10 +627,27 @@ void gfx_icon(int x, int y, const unsigned int* pal, const unsigned char* px, in
     }
 }
 
+// Draws a picture (0x00RRGGBB pixels, sw x sh, "sstride" pixels per row) stretched to dw x dh (nearest neighbour). Respects the clip.
+void gfx_blit_scaled(int dx, int dy, int dw, int dh, const unsigned int* src, int sw, int sh, int sstride) {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    static int xmap[GFX_W];
+    int i0 = 0, i1 = dw, j0 = 0, j1 = dh;
+    if (dx + i0 < gcx0) i0 = gcx0 - dx;
+    if (dy + j0 < gcy0) j0 = gcy0 - dy;
+    if (dx + i1 > gcx1) i1 = gcx1 - dx;
+    if (dy + j1 > gcy1) j1 = gcy1 - dy;
+    if (i1 > GFX_W) i1 = GFX_W;
+    for (int i = i0; i < i1; i++) xmap[i] = (int)(((unsigned)i * (unsigned)sw) / (unsigned)dw);
+    for (int j = j0; j < j1; j++) {
+        const unsigned int* s = src + (int)((unsigned)j * (unsigned)sh / (unsigned)dh) * sstride;
+        unsigned int* d = gfxi_back + (dy + j) * GFX_W + dx;
+        for (int i = i0; i < i1; i++) d[i] = s[xmap[i]];
+    }
+}
+
 void gfx_text_glow(int x, int y, const char* s, unsigned int fg) {
-    for (int dy = -1; dy <= 1; dy++)
-        for (int dx = -1; dx <= 1; dx++)
-            if (dx || dy) gfx_text(x + dx, y + dy, s, 0x0A1A2C, -1);
+    // soft 1px drop shadow (~35% dark) instead of a hard halo
+    gfxi_aa_text(x + 1, y + 1, s, 0x0A1A2C, gfx_font_aa_reg, -1, 90);
     gfx_text(x, y, s, fg, -1);
 }
 
@@ -595,9 +666,7 @@ static int wp_glow(int dx, int dy, int r) {                       // 0..256, smo
 }
 static int wp_abs(int v) { return v < 0 ? -v : v; }
 static bool wp_done = false;
-void gfx_wallpaper_make() {
-    if (wp_done) return;
-    wp_done = true;
+static void wp_aurora() {
     for (int y = 0; y < WP_H; y++) {
         for (int x = 0; x < WP_W; x++) {
             int r = 6 + (y * 6) / WP_H, g = 20 + (y * 40) / WP_H, b = 36 + (y * 34) / WP_H;     // dark blue-teal vertical gradient
@@ -649,6 +718,61 @@ void gfx_wallpaper_make() {
         }
     }
 }
+
+void gfx_wallpaper_make() {                                      // the default wallpaper (once, at start-up)
+    if (wp_done) return;
+    wp_done = true;
+    wp_aurora();
+}
+// Wallpaper presets: 0 = aurora, 1..5 = smooth colour gradients with a soft glow
+static const unsigned int wp_top[6] = { 0, 0x0A2A6A, 0x083A22, 0x2A0F5A, 0x2B1055, 0x14181E };
+static const unsigned int wp_bot[6] = { 0, 0x58A8F5, 0x6FD08A, 0xC07AE0, 0xFF9A55, 0x56627A };
+void gfx_wallpaper_set_preset(int p) {
+    wp_done = true;
+    if (p <= 0 || p > 5) { wp_aurora(); return; }
+    unsigned int t = wp_top[p], b = wp_bot[p];
+    for (int y = 0; y < GFX_HT; y++) {
+        int f = y * 256 / GFX_HT;
+        unsigned int base = 0;
+        for (int k = 0; k < 3; k++) {
+            int sh = 16 - 8 * k;
+            int v = (int)((t >> sh) & 255) * (256 - f) / 256 + (int)((b >> sh) & 255) * f / 256;
+            base |= (unsigned)v << sh;
+        }
+        unsigned int* d = gfxi_wall + y * GFX_W;
+        for (int x = 0; x < GFX_W; x++) {
+            int dx = (x - GFX_W * 3 / 4) / 2, dy = (y - GFX_HT / 4) / 2;                  // glow near the top right
+            int g = wp_glow(dx, dy, 330) * 70 / 256;
+            unsigned int c = 0;
+            for (int k = 0; k < 3; k++) {
+                int sh = 16 - 8 * k;
+                int v = (int)((base >> sh) & 255) + g;
+                if (v > 255) v = 255;
+                c |= (unsigned)v << sh;
+            }
+            d[x] = c;
+        }
+    }
+}
+// A picture as wallpaper: scaled to cover the screen (the extra part is cut off at the edges)
+void gfx_wallpaper_from_pixels(const unsigned int* src, int w, int h, int stride) {
+    if (w < 1 || h < 1) return;
+    wp_done = true;
+    bool by_height = (w * GFX_HT > h * GFX_W);                                           // picture is wider than the screen
+    int ox = 0, oy = 0;
+    if (by_height) ox = (w - GFX_W * h / GFX_HT) / 2; else oy = (h - GFX_HT * w / GFX_W) / 2;
+    for (int y = 0; y < GFX_HT; y++) {
+        int sy = by_height ? y * h / GFX_HT : oy + y * w / GFX_W;
+        if (sy >= h) sy = h - 1;
+        const unsigned int* row = src + sy * stride;
+        unsigned int* d = gfxi_wall + y * GFX_W;
+        for (int x = 0; x < GFX_W; x++) {
+            int sx = by_height ? ox + x * h / GFX_HT : x * w / GFX_W;
+            if (sx >= w) sx = w - 1;
+            d[x] = row[sx];
+        }
+    }
+}
 void gfx_wallpaper_blit(int x, int y, int w, int h) {
     int x1 = x + w, y1 = y + h;
     if (x < gcx0) x = gcx0;
@@ -661,6 +785,9 @@ void gfx_wallpaper_blit(int x, int y, int w, int h) {
 }
 
 // one font glyph drawn s times bigger (s x s blocks), for big letters on the log-on avatars
+// the 16 bytes (one per row, bit 7 = leftmost pixel) of an 8x16 glyph, for apps that draw text into their own pictures (Video Editor)
+const unsigned char* gfx_font_bits(unsigned char ch) { return gfxi_font + ch * 16; }
+
 void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s) {
     const unsigned char* g = gfxi_font + ch * 16;
     for (int r = 0; r < 16; r++)

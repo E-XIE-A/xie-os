@@ -17,6 +17,10 @@ extern const VIcon vicon_settings;
 extern const VIcon vicon_recycle;
 extern const VIcon vicon_snake;
 extern const VIcon vicon_disc;
+extern const VIcon vicon_clock;       // gfx_vista2.cpp (tools/make_icons3.py)
+extern const VIcon vicon_pictures;
+extern const VIcon vicon_taskmgr;
+extern const VIcon vicon_help;
 
 // The Start orb (56x56, with the dino on it). Normal and lit (menu open) pictures share one palette.
 extern const unsigned int vi_orb_pal[256];

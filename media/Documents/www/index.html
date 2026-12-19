@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>XIE Web demo pages</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<h1>XIE Web: demo pages</h1>
+<p>These pages live on the XIE drive in <b>/Documents/www</b>. They test the parts of the browser.
+There is <i>no JavaScript</i> anywhere: scripts are counted and never run.</p>
+<div class="note">Tip: press <b>/</b> to find text, <b>u</b> to see the source, <b>d</b> to bookmark this page,
+the arrow keys and Page Up / Page Down to scroll.</div>
+<h2>Pages</h2>
+<ul>
+<li><a href="typography.html">Typography</a>: headings, bold, code, quotes, rules, entities</li>
+<li><a href="lists.html">Lists</a>: bullets, numbers, nested lists, definitions</li>
+<li><a href="tables.html">Tables</a>: borders, column spans, nesting</li>
+<li><a href="images.html">Images</a>: BMP and JPEG pictures, broken and blocked pictures</li>
+<li><a href="styles.html">Styles</a>: the CSS that is supported</li>
+<li><a href="forms.html">Forms</a>: shown read-only with a warning</li>
+<li><a href="security.html">Security</a>: scripts, iframes and other things that are blocked</li>
+<li><a href="hostile.html">Hostile page</a>: deep nesting, huge attributes, 10000 entities, nothing closed</li>
+<li><a href="hostile-limit.html">Element limit</a>: eight thousand elements, only 6000 are kept</li>
+<li><a href="long.html">A long page</a> to try scrolling</li>
+</ul>
+<h2>Other places</h2>
+<ul>
+<li><a href="about:home">about:home</a> is not reachable from a web page, but this is a local file so it is allowed.</li>
+<li><a href="http://example.com/">http://example.com/</a> shows the not-encrypted warning first.</li>
+<li><a href="https://example.com/">https://example.com/</a> gives "Network not connected yet".</li>
+<li><a href="javascript:alert(1)">javascript:alert(1)</a> is refused.</li>
+</ul>
+<hr>
+<p><small>Web 1.0 - made for XIE.</small></p>
+</body>
+</html>

@@ -1,7 +1,10 @@
-// XIE pixel dialogs (Windows 2000 look). See gfx_dlg.h.
+// XIE pixel dialogs (Vista / Aero look). See gfx_dlg.h.
 #include "gfx.h"
 #include "gfx_assets.h"
+#include "gfx_vista.h"
 #include "gfx_dlg.h"
+#include "gfx_fat.h"
+#include "gfx_cfg.h"
 
 // ---- things that live in kernel.cpp ----
 extern volatile unsigned int ticks;
@@ -48,31 +51,70 @@ static void text_center(int cx, int y, const char* s, unsigned int fg, long bg) 
     gfx_text(cx - gfx_text_width(s) / 2, y, s, fg, bg);
 }
 
-static void dotted_rect(int x, int y, int w, int h) {
-    for (int i = 0; i < w; i += 2) { gfx_pixel(x + i, y, 0); gfx_pixel(x + i, y + h - 1, 0); }
-    for (int i = 0; i < h; i += 2) { gfx_pixel(x, y + i, 0); gfx_pixel(x + w - 1, y + i, 0); }
+// ---- Aero helpers (static, local to this file) ----
+static void shadow_rings(int x, int y, int w, int h, int n) {          // soft drop shadow made of stacked translucent rounded rects
+    for (int k = n; k >= 1; k--) gfx_blend_gv(x - k, y - k + 4, w + 2 * k, h + 2 * k, 0x000814, 0x000814, 9, 9, 5, 5);
 }
 
-static void draw_button(int x, int y, int w, int h, const char* label, bool pressed, bool focus) {
-    gfx_fill(x, y, w, h, C_FACE);
-    int off = 0;
-    if (pressed) {
-        gfx_rect(x, y, w, h, C_DKSHADOW);
-        gfx_rect(x + 1, y + 1, w - 2, h - 2, C_SHADOW);
-        off = 1;
-    } else {
-        gfx_bevel(x, y, w, h, GFX_BUTTON);
+static void glow_rings(int x, int y, int w, int h) {                    // blue focus / hover glow around a control
+    for (int k = 3; k >= 1; k--) gfx_blend_gv(x - k, y - k, w + 2 * k, h + 2 * k, 0x58A8F0, 0x58A8F0, 70 / k, 70 / k, 5, 5);
+}
+
+// glass frame with a pale body, like a Vista dialog; title is drawn with a glow on the glass strip
+static void glass_frame(int x, int y, int w, int h, const char* title) {
+    shadow_rings(x, y, w, h, 10);
+    gfx_blend_gv(x, y, w, h, 0x82B4E8, 0x2C5490, 238, 246, 5, 5);
+    gfx_blend(x + 3, y + 1, w - 6, 26, 0xFFFFFF, 40);                   // subtle sheen on the title strip
+    gfx_blend(x + 5, y, w - 10, 1, 0xFFFFFF, 170);
+    gfx_blend(x + 5, y + h - 1, w - 10, 1, 0x000000, 150);
+    gfx_blend(x, y + 5, 1, h - 10, 0x0A1830, 120);
+    gfx_blend(x + w - 1, y + 5, 1, h - 10, 0x0A1830, 120);
+    gfx_blend(x + 1, y + 5, 1, h - 10, 0xFFFFFF, 60);
+    gfx_blend(x + w - 2, y + 5, 1, h - 10, 0xFFFFFF, 60);
+    gfx_text_glow(x + 14, y + 6, title, 0xFFFFFF);
+    gfx_blend_gv(x + 6, y + 28, w - 12, h - 34, 0xF7FAFE, 0xE2EAF4, 256, 256, 3, 3);   // body
+    gfx_blend(x + 6, y + 28, w - 12, 1, 0x0A1830, 90);
+}
+
+static void aero_button(int x, int y, int w, int h, const char* label, bool pressed, bool focus) {
+    if (focus) glow_rings(x, y, w, h);
+    gfx_blend_gv(x, y, w, h, pressed ? 0xC2D3E8 : 0xFBFDFF, pressed ? 0xA6BCD8 : 0xCDDBEC, 256, 256, 4, 4);
+    gfx_blend(x + 1, y + h / 2, w - 2, h / 2 - 1, 0x8FA9CC, pressed ? 30 : 38);
+    gfx_blend(x + 3, y + 1, w - 6, 1, 0xFFFFFF, pressed ? 80 : 220);
+    unsigned int bc = focus ? 0x2F75B0 : 0x6E7F94;
+    gfx_blend(x + 3, y, w - 6, 1, bc, 235);
+    gfx_blend(x + 3, y + h - 1, w - 6, 1, bc, 235);
+    gfx_blend(x, y + 3, 1, h - 6, bc, 235);
+    gfx_blend(x + w - 1, y + 3, 1, h - 6, bc, 235);
+    int o = pressed ? 1 : 0;
+    gfx_text(x + (w - gfx_text_width(label)) / 2 + o, y + (h - 16) / 2 + o, label, 0x14283C, -1);
+}
+
+static int isqrt(int v) { int r = 0; while ((r + 1) * (r + 1) <= v) r++; return r; }
+
+// soft elliptical light blob: n stacked shrinking ellipses (used for the aurora)
+static void blob(int cx, int cy, int rx, int ry, unsigned int c, int a) {
+    const int L = 14;
+    for (int l = 0; l < L; l++) {
+        int ey = ry * (L - l) / L;
+        int ex = rx * (L - l) / L;
+        for (int y = -ey; y <= ey; y++) {
+            int hw = ex * isqrt(1000000 - (y * 1000 / (ey ? ey : 1)) * (y * 1000 / (ey ? ey : 1))) / 1000;
+            if (hw > 0) gfx_blend(cx - hw, cy + y, hw * 2, 1, c, a);
+        }
     }
-    gfx_text(x + (w - gfx_text_width(label)) / 2 + off, y + (h - 16) / 2 + off, label, C_TEXT, -1);
-    if (focus) dotted_rect(x + 4 + off, y + 4 + off, w - 8, h - 8);
 }
 
-static void draw_window(int x, int y, int w, int h, const char* title) {
-    gfx_fill(x + 4, y + 4, w, h, 0x202020);       // hard drop shadow
-    gfx_fill(x, y, w, h, C_FACE);
-    gfx_bevel(x, y, w, h, GFX_RAISED);
-    gfx_gradient_h(x + 3, y + 3, w - 6, 18, C_TITLE_A, C_TITLE_B);
-    gfx_text_bold(x + 8, y + 4, title, C_WHITE, -1);
+static void aurora_bg() {                                               // used where the wallpaper is not ready yet (boot splash)
+    gfx_gradient_v(0, 0, gfx_w, gfx_h, 0x0C2448, 0x030A18);
+    blob(260, 200, 420, 190, 0x2A8AD0, 3);
+    blob(780, 520, 460, 200, 0x2AB8A0, 3);
+    blob(540, 700, 520, 140, 0x6A4AC8, 3);
+}
+
+static void dim_wallpaper(int a) {                                      // wallpaper + dark veil, for the shutdown screens
+    gfx_wallpaper_blit(0, 0, gfx_w, gfx_h);
+    gfx_blend(0, 0, gfx_w, gfx_h, 0x000814, a);
 }
 
 static bool inside(int px, int py, int x, int y, int w, int h) {
@@ -92,35 +134,55 @@ static const char* const choice_desc[2][3] = {
     {"Ends your session and restarts", "the computer.", ""}
 };
 
+#define SD_W 400
+#define SD_H 200
+#define SD_M 16                                                       // margin saved around the dialog (for the soft shadow)
+#define SD_COMBO_X 80
+#define SD_COMBO_Y 66
+#define SD_COMBO_W 280
+#define SD_OK_X 210
+#define SD_CANCEL_X 300
+#define SD_BTN_Y 160
+
 static void sd_draw(int dx, int dy, int sel, int pressed) {
-    draw_window(dx, dy, 344, 180, "Shut Down XIE");
-    gfx_sprite(dx + 10, dy + 36, icon32_computer, 32, 32);
-    gfx_text(dx + 52, dy + 32, "What do you want the computer to do?", C_TEXT, -1);
-    // the drop-down look box
-    gfx_fill(dx + 52, dy + 54, 256, 22, C_WHITE);
-    gfx_bevel(dx + 52, dy + 54, 256, 22, GFX_SUNKEN);
-    gfx_fill(dx + 56, dy + 57, 230, 16, C_SELECT);
-    gfx_text(dx + 58, dy + 57, choice_name[sel], C_WHITE, -1);
-    // arrow button
-    gfx_fill(dx + 308 - 20, dy + 56, 18, 18, C_FACE);
-    if (pressed == 3) { gfx_rect(dx + 288, dy + 56, 18, 18, C_SHADOW); }
-    else gfx_bevel(dx + 288, dy + 56, 18, 18, GFX_RAISED);
-    for (int i = 0; i < 4; i++) gfx_hline(dx + 293 + i, dy + 63 + i, 8 - 2 * i, 0);
+    glass_frame(dx, dy, SD_W, SD_H, "Shut Down XIE");
+    gfx_icon(dx + 22, dy + 44, vicon_computer.pal, vicon_computer.p48, 48, 48);
+    gfx_text(dx + 80, dy + 40, "What do you want the computer to do?", 0x14283C, -1);
+    // the drop-down box
+    int cx = dx + SD_COMBO_X, cy = dy + SD_COMBO_Y;
+    gfx_blend_gv(cx, cy, SD_COMBO_W, 24, 0xFFFFFF, 0xE6EEF8, 256, 256, 3, 3);
+    gfx_blend(cx + 3, cy, SD_COMBO_W - 6, 1, 0x6E7F94, 235);
+    gfx_blend(cx + 3, cy + 23, SD_COMBO_W - 6, 1, 0x9FB0C4, 235);
+    gfx_blend(cx, cy + 3, 1, 18, 0x6E7F94, 235);
+    gfx_blend(cx + SD_COMBO_W - 1, cy + 3, 1, 18, 0x6E7F94, 235);
+    gfx_blend_gv(cx + 3, cy + 3, SD_COMBO_W - 30, 18, 0xDCEEFF, 0xA9D0F5, 256, 256, 2, 2);   // selected row
+    gfx_blend(cx + 4, cy + 3, SD_COMBO_W - 32, 1, 0xFFFFFF, 200);
+    gfx_text(cx + 9, cy + 4, choice_name[sel], 0x0A1E36, -1);
+    // arrow button (right end of the box)
+    int ax = cx + SD_COMBO_W - 24;
+    if (pressed == 3) glow_rings(cx, cy, SD_COMBO_W, 24);
+    gfx_blend_gv(ax, cy + 2, 22, 20, pressed == 3 ? 0xB8CCE4 : 0xF4F8FD, pressed == 3 ? 0x9CB6D6 : 0xC6D6E8, 256, 256, 2, 2);
+    gfx_blend(ax, cy + 2, 1, 20, 0x8497AE, 200);
+    for (int i = 0; i < 4; i++) gfx_hline(ax + 6 + i, cy + 9 + i, 8 - 2 * i, 0x24405E);
     for (int i = 0; i < 3; i++) {
-        if (choice_desc[sel][i][0]) gfx_text(dx + 52, dy + 86 + i * 16, choice_desc[sel][i], C_TEXT, -1);
+        if (choice_desc[sel][i][0]) gfx_text(dx + 80, dy + 100 + i * 16, choice_desc[sel][i], 0x3A4A5C, -1);
     }
-    draw_button(dx + 174, dy + 145, 75, 23, "OK", pressed == 1, true);
-    draw_button(dx + 259, dy + 145, 75, 23, "Cancel", pressed == 2, false);
+    // footer
+    gfx_blend(dx + 6, dy + 150, SD_W - 12, 1, 0xB4C4D8, 255);
+    gfx_blend(dx + 6, dy + 151, SD_W - 12, SD_H - 157, 0xC6D6EA, 150);
+    aero_button(dx + SD_OK_X, dy + SD_BTN_Y, 80, 26, "OK", pressed == 1, true);
+    aero_button(dx + SD_CANCEL_X, dy + SD_BTN_Y, 80, 26, "Cancel", pressed == 2, false);
 }
 
 int gdlg_shutdown(int initial) {
     bool old_listen = mouse_listening;
     mouse_listening = true;
     gfx_noclip();
-    int dx = (gfx_w - 344) / 2, dy = (gfx_h - 180) / 2;
-    for (int y = 0; y < 192; y++)
-        for (int x = 0; x < 352; x++)
-            saved_px[y * 352 + x] = gfx_getpixel(dx + x, dy + y);
+    int dx = (gfx_w - SD_W) / 2, dy = (gfx_h - SD_H) / 2;
+    const int RW = SD_W + 2 * SD_M, RH = SD_H + 2 * SD_M;
+    for (int y = 0; y < RH; y++)
+        for (int x = 0; x < RW; x++)
+            saved_px[y * RW + x] = gfx_getpixel(dx - SD_M + x, dy - SD_M + y);
     int sel = (initial == 1) ? 1 : 0;
     int result = -2;
     gfx_cursor_show(true);
@@ -139,17 +201,17 @@ int gdlg_shutdown(int initial) {
         else if (c == 5) {
             int mx = mouse_x, my = mouse_y;
             int hit = 0;
-            if (inside(mx, my, dx + 52, dy + 54, 256, 22)) hit = 3;
-            else if (inside(mx, my, dx + 174, dy + 145, 75, 23)) hit = 1;
-            else if (inside(mx, my, dx + 259, dy + 145, 75, 23)) hit = 2;
+            if (inside(mx, my, dx + SD_COMBO_X, dy + SD_COMBO_Y, SD_COMBO_W, 24)) hit = 3;
+            else if (inside(mx, my, dx + SD_OK_X, dy + SD_BTN_Y, 80, 26)) hit = 1;
+            else if (inside(mx, my, dx + SD_CANCEL_X, dy + SD_BTN_Y, 80, 26)) hit = 2;
             if (hit) {
                 int pressed = hit;
                 sd_draw(dx, dy, sel, pressed); gfx_flip();
                 while (mouse_prev_left) {
                     int hx = mouse_x, hy = mouse_y;
-                    bool over = (hit == 3) ? inside(hx, hy, dx + 52, dy + 54, 256, 22)
-                              : (hit == 1) ? inside(hx, hy, dx + 174, dy + 145, 75, 23)
-                              : inside(hx, hy, dx + 259, dy + 145, 75, 23);
+                    bool over = (hit == 3) ? inside(hx, hy, dx + SD_COMBO_X, dy + SD_COMBO_Y, SD_COMBO_W, 24)
+                              : (hit == 1) ? inside(hx, hy, dx + SD_OK_X, dy + SD_BTN_Y, 80, 26)
+                              : inside(hx, hy, dx + SD_CANCEL_X, dy + SD_BTN_Y, 80, 26);
                     int np = over ? hit : 0;
                     if (np != pressed) { pressed = np; sd_draw(dx, dy, sel, pressed); gfx_flip(); }
                     gfx_cursor_set(mouse_x, mouse_y);
@@ -165,9 +227,9 @@ int gdlg_shutdown(int initial) {
         if (redraw && result == -2) { sd_draw(dx, dy, sel, 0); gfx_flip(); gfx_cursor_set(mouse_x, mouse_y); }
     }
     if (result == -1) {
-        for (int y = 0; y < 192; y++)
-            for (int x = 0; x < 352; x++)
-                gfx_pixel(dx + x, dy + y, saved_px[y * 352 + x]);
+        for (int y = 0; y < RH; y++)
+            for (int x = 0; x < RW; x++)
+                gfx_pixel(dx - SD_M + x, dy - SD_M + y, saved_px[y * RW + x]);
         gfx_flip();
         gfx_cursor_set(mouse_x, mouse_y);
     }
@@ -177,23 +239,37 @@ int gdlg_shutdown(int initial) {
 
 // ======================= restart / shutdown screens =======================
 
+#define BP_W 280                                                      // progress track width on the shutdown / restart screens
+
 static void blue_screen(const char* msg) {
     gfx_noclip();
     gfx_cursor_show(false);
-    gfx_gradient_v(0, 0, gfx_w, gfx_h, C_DESKTOP, 0x1A3A6A);
+    dim_wallpaper(90);
     int cx = gfx_w / 2, cy = gfx_h / 2;
-    big_xie(cx - 28, cy - 100, 3, C_WHITE);
-    text_center(cx, cy - 40, msg, C_WHITE, -1);
-    gfx_fill(cx - 100, cy, 200, 16, 0x102040);
-    gfx_bevel(cx - 100, cy, 200, 16, GFX_SUNKEN);
+    int pw = 380, ph = 190, px = cx - pw / 2, py = cy - ph / 2;
+    shadow_rings(px, py, pw, ph, 12);
+    gfx_blend_gv(px, py, pw, ph, 0x7FB0E6, 0x1E4272, 215, 232, 5, 5);
+    gfx_blend_gv(px + 3, py + 1, pw - 6, ph / 2, 0xFFFFFF, 0xFFFFFF, 34, 0, 4, 0);
+    gfx_blend(px + 5, py, pw - 10, 1, 0xFFFFFF, 180);
+    gfx_blend(px + 5, py + ph - 1, pw - 10, 1, 0x000000, 150);
+    gfx_blend(px, py + 5, 1, ph - 10, 0xFFFFFF, 70);
+    gfx_blend(px + pw - 1, py + 5, 1, ph - 10, 0xFFFFFF, 70);
+    gfx_icon(cx - 28, py + 20, vi_orb_pal, vi_orb_px, 56, 56);
+    gfx_text_glow(cx - gfx_text_width(msg) / 2, py + 92, msg, 0xFFFFFF);
+    int tx = cx - BP_W / 2, ty = py + 130;
+    gfx_blend_gv(tx - 1, ty - 1, BP_W + 2, 16, 0xFFFFFF, 0xFFFFFF, 60, 60, 4, 4);   // track
+    gfx_blend_gv(tx, ty, BP_W, 14, 0x061428, 0x10294A, 235, 235, 4, 4);
     gfx_flip();
 }
 
 static void blue_progress(int ms_steps) {
     int cx = gfx_w / 2, cy = gfx_h / 2;
+    int tx = cx - BP_W / 2, ty = cy - 95 + 130;
     for (int i = 0; i < ms_steps; i++) {
-        gfx_fill(cx - 97 + i * 12, cy + 3, 10, 10, gfx_mix(0x0A246A, 0x6FA8E0, i * 256 / 16));
-        gfx_flip_rect(cx - 100, cy, 200, 16);
+        int fw = (i + 1) * (BP_W - 4) / ms_steps;
+        gfx_blend_gv(tx + 2, ty + 2, fw, 10, 0x9AD8FF, 0x2C7AD0, 250, 250, 3, 3);
+        gfx_blend(tx + 3, ty + 2, fw - 2, 4, 0xFFFFFF, 70);
+        gfx_flip_rect(tx - 2, ty - 2, BP_W + 4, 18);
         wait_ticks(120 / ms_steps);
     }
 }
@@ -209,8 +285,15 @@ void gdlg_restart_screen() {
 void gdlg_shutdown_screen() {
     blue_screen("XIE is shutting down...");
     blue_progress(15);
-    gfx_fill(0, 0, gfx_w, gfx_h, 0);
-    text_center(gfx_w / 2, gfx_h / 2 - 8, "It's now safe to turn off your computer.", 0xFF8000, -1);
+    gfx_noclip();
+    gfx_gradient_v(0, 0, gfx_w, gfx_h, 0x0A1A30, 0x02060E);
+    const char* m = "It's now safe to turn off your computer.";
+    int cx = gfx_w / 2, cy = gfx_h / 2;
+    int pw = 420, ph = 70, px = cx - pw / 2, py = cy - ph / 2;
+    shadow_rings(px, py, pw, ph, 8);
+    gfx_blend_gv(px, py, pw, ph, 0x4A78B0, 0x1A3458, 150, 170, 5, 5);
+    gfx_blend(px + 5, py, pw - 10, 1, 0xFFFFFF, 130);
+    gfx_text_glow(cx - gfx_text_width(m) / 2, cy - 8, m, 0xFFE0A8);
     gfx_flip();
     beep(784, 10);
     wait_ticks(12);
@@ -230,52 +313,65 @@ static bool splash_wait(unsigned int hundredths) {
     return false;
 }
 
-static const int SP_TX = 197, SP_TY = 330;   // progress track position (406x16)
+static const int SP_TX = 309, SP_TY = 330;   // progress track position (406x16)
 
 static void splash_status(const char* msg) {
-    gfx_fill(0, 360, gfx_w, 24, 0x000018);
-    text_center(gfx_w / 2, 366, msg, 0xC0C0C0, -1);
+    gfx_clip(0, 360, gfx_w, 24);
+    aurora_bg();
+    gfx_noclip();
+    gfx_text_glow(gfx_w / 2 - gfx_text_width(msg) / 2, 366, msg, 0xDCEBFA);
     gfx_flip_rect(0, 360, gfx_w, 24);
+}
+
+static void splash_wordmark(int wx, int wy, unsigned int c, bool glow) {
+    if (glow) {
+        blob(wx + 76, wy + 28, 190, 80, 0x4AA0F0, 3);
+        big_xie(wx + 3, wy + 4, 8, 0x04101E);                                   // soft shadow
+    }
+    big_xie(wx, wy, 8, c);
 }
 
 void gdlg_boot_splash() {
     gfx_noclip();
     gfx_cursor_show(false);
-    gfx_fill(0, 0, gfx_w, gfx_h, 0x000018);
+    aurora_bg();
     bool skip = false;
-    int wx = (gfx_w - 19 * 8) / 2, wy = 150;
-    // wordmark fades in: gray, light, white, with blue shadow
-    unsigned int fade[4] = {0x404040, 0x808080, 0xFFFFFF, 0xFFFFFF};
+    int wx = (gfx_w - 19 * 8) / 2, wy = 212;
+    unsigned int fade[4] = {0x203858, 0x587CA8, 0xDCEBFA, 0xFFFFFF};
     gfx_flip();
+    gfx_icon(gfx_w / 2 - 28, 108, vi_orb_pal, vi_orb_px, 56, 56);
     for (int i = 0; i < 4; i++) {
-        gfx_fill(wx - 10, wy - 10, 19 * 8 + 30, 7 * 8 + 30, 0x000018);
-        if (i >= 2) big_xie(wx + 4, wy + 4, 8, 0x0A246A);
-        big_xie(wx, wy, 8, fade[i]);
-        gfx_flip_rect(wx - 10, wy - 10, 19 * 8 + 30, 7 * 8 + 30);
+        gfx_clip(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
+        aurora_bg();
+        gfx_noclip();
+        splash_wordmark(wx, wy, fade[i], i >= 2);
+        gfx_flip_rect(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
         if (!skip) skip = splash_wait(25);
     }
-    gfx_fill(wx, wy + 7 * 8 + 14, 19 * 8, 2, 0x3A6EA5);
+    gfx_blend(wx, wy + 7 * 8 + 14, 19 * 8, 2, 0x6CB8FF, 200);
     const char* tagline = "Built from scratch in C++ and assembly";
-    text_center(gfx_w / 2, 250, tagline, 0x808080, -1);
-    text_center(gfx_w / 2, gfx_h - 40, "XIE - a hobby operating system", 0x606060, -1);
-    gfx_fill(SP_TX, SP_TY, 406, 16, 0x101830);
-    gfx_bevel(SP_TX, SP_TY, 406, 16, GFX_SUNKEN);
+    gfx_text_glow(gfx_w / 2 - gfx_text_width(tagline) / 2, 298, tagline, 0xB4CCE8);
+    const char* foot = "XIE - a hobby operating system";
+    gfx_text_glow(gfx_w / 2 - gfx_text_width(foot) / 2, gfx_h - 40, foot, 0x8CA8C8);
+    gfx_blend_gv(SP_TX - 1, SP_TY - 1, 408, 18, 0xFFFFFF, 0xFFFFFF, 50, 50, 5, 5);   // track
+    gfx_blend_gv(SP_TX, SP_TY, 406, 16, 0x061226, 0x10264A, 235, 235, 5, 5);
     gfx_flip();
 
     for (int i = 0; i < 40; i++) {
         if (i == 0) { splash_status("Checking for a data disk..."); disk_init(); }
-        else if (i == 14) { splash_status("Loading your files..."); disk_load(); settings_load(); }
+        else if (i == 14) { splash_status("Loading your files..."); disk_load(); settings_load(); fat_mount(); cfg_init(); }
         else if (i == 30) splash_status("Starting the desktop...");
-        gfx_fill(SP_TX + 3 + i * 10, SP_TY + 3, 8, 10, gfx_mix(0x0A246A, 0x3A6EA5, i * 256 / 39));
+        int fw = (i + 1) * 402 / 40;
+        gfx_blend_gv(SP_TX + 2, SP_TY + 2, fw, 12, 0x9AD8FF, 0x2C7AD0, 250, 250, 4, 4);
+        gfx_blend(SP_TX + 3, SP_TY + 2, fw - 2, 5, 0xFFFFFF, 70);
         gfx_flip_rect(SP_TX, SP_TY, 406, 16);
         if (!skip) skip = splash_wait(4);
     }
     if (!skip) {
         splash_status("Welcome to XIE!");
-        beep(523, 10);
         skip = splash_wait(12);
-        if (!skip) { beep(659, 10); skip = splash_wait(12); }
-        if (!skip) { beep(784, 25); splash_wait(40); }
+        if (!skip) { skip = splash_wait(12); }
+        if (!skip) { splash_wait(40); }
     }
     asm volatile ("cli");
     key_tail = key_head;

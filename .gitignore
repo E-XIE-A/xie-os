@@ -6,3 +6,15 @@ step9.ps1
 record.ps1
 RESUME.txt
 DEMO-CHECKLIST.txt
+# big generated files and my own backups
+xie-drive.vhd
+xie-usb.img
+media.img
+osA.img
+osB.img
+osV9.img
+osV10.img
+*.tar.gz
+backup/
+_to_delete/
+__pycache__/

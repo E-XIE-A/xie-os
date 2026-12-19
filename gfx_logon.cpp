@@ -1,11 +1,17 @@
 // gfx_logon.cpp : the Vista-style log-on screen with several profiles.
 //   * Profiles are saved in the LAST sector of disk.img (sector 2047), so they survive a restart.
-//   * Each profile has a name, a colour, and an optional password (stored as a hash, not as plain text).
+//   * Each profile has a name, a colour, and an optional password. Passwords are never stored: only an Argon2id hash with a random
+//     per-profile salt (slow and memory-hard on purpose, so guessing is expensive). Old djb2 hashes are upgraded on the first good log-on.
+//   * The list is saved to /System/profiles.dat on the data drive (so a USB stick works on its own) and, when present, to disk.img too.
+//   * After 3 wrong passwords the log-on locks for 1, 2, 4 ... 32 seconds (brute-force brake).
 //   * Click a profile (or use the arrow keys) and press Enter to log on. The "+" tile adds a new profile.
 #include "gfx.h"
+#include "gfx_cfg.h"
 #include "gfx_assets.h"
 #include "gfx_dlg.h"
 #include "gfx_vista.h"
+#include "gfx_fat.h"
+#include "gfx_crypto.h"
 
 // ---- things that live in kernel.cpp ----
 extern volatile unsigned int ticks;
@@ -28,10 +34,15 @@ struct ProfileRecord {
     unsigned int magic;
     unsigned int count;
     unsigned int last;                       // profile used most recently (selected first next time)
-    unsigned int pwhash[MAX_PROFILES];       // 0 = no password
+    unsigned int pwhash[MAX_PROFILES];       // 0 = no password, PW_ARGON = Argon2id hash in key[], anything else = OLD djb2 hash (upgraded on log-on)
     unsigned int color[MAX_PROFILES];        // index into avatar_color[]
     char name[MAX_PROFILES][16];
+    unsigned char salt[MAX_PROFILES][16];    // random per profile
+    unsigned char key[MAX_PROFILES][32];     // Argon2id(password, salt)
 };
+#define PW_ARGON 0xA2A2A2A2u
+#define PW_KIB    4096                       // 4 MB of memory ...
+#define PW_PASSES 4                          // ... and 4 passes per guess
 
 static ProfileRecord prof;
 static unsigned short prof_sector[256];
@@ -44,14 +55,36 @@ static bool inside(int px, int py, int x, int y, int w, int h) { return px >= x 
 static void scopy(char* d, const char* s, int max) { int i = 0; while (s[i] && i < max - 1) { d[i] = s[i]; i++; } d[i] = 0; }
 static bool seq(const char* a, const char* b) { int i = 0; while (a[i] && a[i] == b[i]) i++; return a[i] == b[i]; }
 
-static unsigned int hash_pw(const char* s) {        // djb2; 0 means "no password"
+static unsigned int hash_pw(const char* s) {        // the OLD djb2 hash (only used to recognise and upgrade old profiles)
     if (!s[0]) return 0;
     unsigned int h = 5381;
     for (int i = 0; s[i]; i++) h = h * 33 + (unsigned char)s[i];
     return h ? h : 1;
 }
+static void pw_set(int i, const char* pw) {         // give profile i a password (empty = none): fresh random salt + Argon2id
+    for (int k = 0; k < 16; k++) prof.salt[i][k] = 0;
+    for (int k = 0; k < 32; k++) prof.key[i][k] = 0;
+    if (!pw[0]) { prof.pwhash[i] = 0; return; }
+    crypto_random(prof.salt[i], 16);
+    if (crypto_password_hash(prof.key[i], pw, (size_t)slen(pw), prof.salt[i], PW_KIB, PW_PASSES) == 0) prof.pwhash[i] = PW_ARGON;
+    else prof.pwhash[i] = hash_pw(pw);               // heap exhausted (should never happen): fall back rather than lock the user out
+}
+static bool pw_verify(int i, const char* pw) {      // true when pw is right for profile i (constant-time compare)
+    if (!prof.pwhash[i]) return true;
+    if (prof.pwhash[i] != PW_ARGON) {                // old profile: check the old hash once, then upgrade it to Argon2id
+        if (hash_pw(pw) != prof.pwhash[i]) return false;
+        pw_set(i, pw); return true;
+    }
+    unsigned char k[32];
+    if (crypto_password_hash(k, pw, (size_t)slen(pw), prof.salt[i], PW_KIB, PW_PASSES) != 0) return false;
+    int ok = crypto_equal(k, prof.key[i], 32);
+    crypto_secure_wipe(k, sizeof(k));
+    return ok != 0;
+}
+static unsigned int fails = 0, lock_until = 0;       // brute-force brake: see the log-on loop
 
 static void prof_save() {
+    if (fat_ok()) { unsigned int c; fat_mkdir(fat_root(), "System", &c); fat_write_file("/System/profiles.dat", (const char*)&prof, (unsigned)sizeof(prof)); }
     if (!disk_present) return;
     for (int i = 0; i < 256; i++) prof_sector[i] = 0;
     unsigned char* src = (unsigned char*)&prof;
@@ -63,12 +96,17 @@ static void prof_add(const char* name, const char* pw) {
     if (prof.count >= MAX_PROFILES) return;
     int i = prof.count++;
     scopy(prof.name[i], name, 16);
-    prof.pwhash[i] = hash_pw(pw);
+    pw_set(i, pw);
     prof.color[i] = i % 6;
 }
 static void prof_load() {
     bool ok = false;
-    if (disk_present && disk_read_sector(PROFILE_SECTOR, prof_sector)) {
+    unsigned int got = 0; static char fbuf[sizeof(ProfileRecord) + 8];
+    if (fat_ok() && fat_read_file("/System/profiles.dat", fbuf, sizeof(fbuf), &got) && got == sizeof(prof)) {
+        for (unsigned i = 0; i < sizeof(prof); i++) ((unsigned char*)&prof)[i] = (unsigned char)fbuf[i];
+        ok = prof.magic == PROFILE_MAGIC && prof.count >= 1 && prof.count <= MAX_PROFILES && prof.last < prof.count;
+    }
+    if (!ok && disk_present && disk_read_sector(PROFILE_SECTOR, prof_sector)) {
         unsigned char* src = (unsigned char*)prof_sector;
         unsigned char* dst = (unsigned char*)&prof;
         for (unsigned i = 0; i < sizeof(prof); i++) dst[i] = src[i];
@@ -86,6 +124,8 @@ static void prof_load() {
 static void prof_remove(int idx) {
     for (int i = idx; i + 1 < (int)prof.count; i++) {
         prof.pwhash[i] = prof.pwhash[i + 1];
+        for (int k = 0; k < 16; k++) prof.salt[i][k] = prof.salt[i + 1][k];
+        for (int k = 0; k < 32; k++) prof.key[i][k] = prof.key[i + 1][k];
         prof.color[i] = prof.color[i + 1];
         scopy(prof.name[i], prof.name[i + 1], 16);
     }
@@ -99,13 +139,32 @@ static void prof_remove(int idx) {
 #define TILE_H 168
 #define TILES_Y 232
 
-static void glass_button(int x, int y, int w, int h, const char* label, bool pressed) {
-    gfx_blend_gv(x, y, w, h, pressed ? 0x5A86B8 : 0xCFE6FA, pressed ? 0x1E3E66 : 0x3E78B8, 200, 215, 4, 4);
-    gfx_blend(x + 2, y + 1, w - 4, h / 2 - 1, 0xFFFFFF, pressed ? 20 : 60);
-    gfx_blend(x + 3, y, w - 6, 1, 0xFFFFFF, 200);
-    gfx_blend(x + 3, y + h - 1, w - 6, 1, 0x000000, 160);
-    gfx_blend(x, y + 3, 1, h - 6, 0xFFFFFF, 120);
-    gfx_blend(x + w - 1, y + 3, 1, h - 6, 0xFFFFFF, 120);
+static void shadow_rings(int x, int y, int w, int h, int n) {          // soft drop shadow: stacked translucent rounded rects
+    for (int k = n; k >= 1; k--) gfx_blend_gv(x - k, y - k + 4, w + 2 * k, h + 2 * k, 0x000814, 0x000814, 8, 8, 5, 5);
+}
+static void glow_rings(int x, int y, int w, int h) {                    // blue glow for the focused / default control
+    for (int k = 3; k >= 1; k--) gfx_blend_gv(x - k, y - k, w + 2 * k, h + 2 * k, 0x58A8F0, 0x58A8F0, 70 / k, 70 / k, 5, 5);
+}
+static void glass_panel(int x, int y, int w, int h, int a0, int a1) {  // centered glass panel with rounded corners and a subtle highlight
+    shadow_rings(x, y, w, h, 12);
+    gfx_blend_gv(x, y, w, h, 0x6A9CD4, 0x10284A, a0, a1, 5, 5);
+    gfx_blend_gv(x + 3, y + 1, w - 6, 40, 0xFFFFFF, 0xFFFFFF, 26, 0, 4, 0);
+    gfx_blend(x + 5, y, w - 10, 1, 0xFFFFFF, 170);
+    gfx_blend(x + 5, y + h - 1, w - 10, 1, 0x000000, 140);
+    gfx_blend(x, y + 5, 1, h - 10, 0xFFFFFF, 80);
+    gfx_blend(x + w - 1, y + 5, 1, h - 10, 0xFFFFFF, 80);
+}
+// glass button for the dark log-on screen; "focus" = default button (blue glow)
+static void glass_button(int x, int y, int w, int h, const char* label, bool pressed, bool focus = false) {
+    if (focus && !pressed) glow_rings(x, y, w, h);
+    gfx_blend_gv(x, y, w, h, pressed ? 0x4A74A8 : 0x9CC4EE, pressed ? 0x1A3860 : 0x2E64A8, 235, 245, 4, 4);
+    gfx_blend(x + 2, y + 1, w - 4, h / 2 - 1, 0xFFFFFF, pressed ? 14 : 38);
+    gfx_blend(x + 3, y + 1, w - 6, 1, 0xFFFFFF, pressed ? 70 : 170);
+    unsigned int bc = focus ? 0xBFE0FF : 0x0A1830;
+    gfx_blend(x + 3, y, w - 6, 1, bc, focus ? 220 : 170);
+    gfx_blend(x + 3, y + h - 1, w - 6, 1, bc, focus ? 220 : 170);
+    gfx_blend(x, y + 3, 1, h - 6, bc, focus ? 220 : 170);
+    gfx_blend(x + w - 1, y + 3, 1, h - 6, bc, focus ? 220 : 170);
     gfx_text_glow(x + (w - gfx_text_width(label)) / 2, y + (h - 16) / 2 + (pressed ? 1 : 0), label, 0xFFFFFF);
 }
 static int tiles_x0(int n) {                       // n tiles (profiles + the "+" tile)
@@ -113,11 +172,14 @@ static int tiles_x0(int n) {                       // n tiles (profiles + the "+
     return (gfx_w - total) / 2;
 }
 static void field(int x, int y, int w, const char* text, bool stars, bool focus) {
-    gfx_blend_gv(x, y, w, 26, 0xFFFFFF, 0xDDE8F4, 235, 235, 3, 3);
-    gfx_blend(x, y, w, 1, 0x000000, 140);
-    gfx_blend(x, y + 25, w, 1, 0xFFFFFF, 160);
-    gfx_blend(x, y, 1, 26, 0x000000, 110);
-    gfx_blend(x + w - 1, y, 1, 26, 0x000000, 110);
+    if (focus) glow_rings(x, y, w, 26);
+    gfx_blend_gv(x, y, w, 26, 0xFFFFFF, 0xE2ECF8, 245, 245, 3, 3);
+    unsigned int bc = focus ? 0x2F75B0 : 0x0A1830;
+    gfx_blend(x + 3, y, w - 6, 1, bc, focus ? 240 : 150);
+    gfx_blend(x + 3, y + 25, w - 6, 1, focus ? bc : 0xFFFFFF, focus ? 240 : 170);
+    gfx_blend(x, y + 3, 1, 20, bc, focus ? 240 : 130);
+    gfx_blend(x + w - 1, y + 3, 1, 20, bc, focus ? 240 : 130);
+    gfx_blend(x + 2, y + 1, w - 4, 1, 0x000000, 28);                   // inner top shade
     int n = slen(text);
     for (int i = 0; i < n; i++) gfx_char(x + 7 + i * 8, y + 5, stars ? '*' : (unsigned char)text[i], 0x10202F, -1);
     if (focus) gfx_vline(x + 7 + n * 8, y + 5, 16, 0x10202F);
@@ -127,19 +189,27 @@ static void field(int x, int y, int w, const char* text, bool stars, bool focus)
 static void lo_draw(int sel, int mode, const char* pw, const char* newname, const char* newpw, int focus, int pressed, bool badpw) {
     gfx_noclip();
     gfx_wallpaper_blit(0, 0, gfx_w, gfx_h);
-    gfx_blend(0, 0, gfx_w, gfx_h, 0x000814, 60);                 // slightly darker so the glass reads well
+    gfx_blend(0, 0, gfx_w, gfx_h, 0x000814, 70);                 // darker veil so the glass reads well
     int cx = gfx_w / 2;
-    gfx_icon(cx - 28, 96, vi_orb_pal, vi_orb_px, 56, 56);
-    gfx_text_glow(cx - gfx_text_width("Welcome to XIE") / 2, 166, "Welcome to XIE", 0xFFFFFF);
-    gfx_text_glow(cx - gfx_text_width("Choose a profile to log on") / 2, 190, "Choose a profile to log on", 0xDCEBFA);
     int n = (int)prof.count + (prof.count < MAX_PROFILES ? 1 : 0);
     int x0 = tiles_x0(n);
+    int by = TILES_Y + TILE_H + 26;
+    {   // the big centered glass panel behind everything
+        int pwid = n * TILE_W + (n - 1) * TILE_GAP + 80;
+        if (pwid < 560) pwid = 560;
+        int ptop = 60, pbot = (mode == 1) ? by + 214 : by + 110;
+        glass_panel(cx - pwid / 2, ptop, pwid, pbot - ptop, 120, 150);
+    }
+    gfx_icon(cx - 28, 82, vi_orb_pal, vi_orb_px, 56, 56);
+    gfx_text_glow(cx - gfx_text_width("Welcome to XIE") / 2, 150, "Welcome to XIE", 0xFFFFFF);
+    gfx_text_glow(cx - gfx_text_width("Choose a profile to log on") / 2, 176, "Choose a profile to log on", 0xDCEBFA);
     for (int i = 0; i < n; i++) {
         int tx = x0 + i * (TILE_W + TILE_GAP), ty = TILES_Y;
         bool plus = i >= (int)prof.count;
         bool on = (i == sel) && mode == 0;
         if (on) {
-            gfx_blend_gv(tx, ty, TILE_W, TILE_H, 0xCFE8FF, 0x5AA0E8, 110, 80, 5, 5);
+            for (int k = 3; k >= 1; k--) gfx_blend_gv(tx - k, ty - k, TILE_W + 2 * k, TILE_H + 2 * k, 0x58A8F0, 0x58A8F0, 22 / k + 6, 22 / k + 6, 5, 5);
+            gfx_blend_gv(tx, ty, TILE_W, TILE_H, 0xBFE0FF, 0x4A8CD8, 105, 80, 5, 5);
             gfx_blend(tx + 4, ty, TILE_W - 8, 1, 0xFFFFFF, 190);
             gfx_blend(tx, ty + 4, 1, TILE_H - 8, 0xDFF0FF, 150);
             gfx_blend(tx + TILE_W - 1, ty + 4, 1, TILE_H - 8, 0xDFF0FF, 150);
@@ -147,34 +217,44 @@ static void lo_draw(int sel, int mode, const char* pw, const char* newname, cons
         }
         int ax = tx + (TILE_W - 96) / 2, ay = ty + 14;
         if (plus) {
-            gfx_blend_gv(ax, ay, 96, 96, 0xFFFFFF, 0xFFFFFF, 40, 15, 5, 5);
-            gfx_blend(ax + 44, ay + 24, 8, 48, 0xFFFFFF, 200);
-            gfx_blend(ax + 24, ay + 44, 48, 8, 0xFFFFFF, 200);
+            gfx_blend_gv(ax - 2, ay - 2, 100, 100, 0xFFFFFF, 0xFFFFFF, 60, 40, 5, 5);
+            gfx_blend_gv(ax, ay, 96, 96, 0x5A8CC8, 0x1E4478, 120, 150, 4, 4);
+            gfx_blend(ax + 44, ay + 24, 8, 48, 0xFFFFFF, 210);
+            gfx_blend(ax + 24, ay + 44, 48, 8, 0xFFFFFF, 210);
             const char* t = "Add profile";
             gfx_text_glow(tx + (TILE_W - gfx_text_width(t)) / 2, ty + 124, t, 0xFFFFFF);
         } else {
             int col = (int)prof.color[i] % 6;
-            gfx_blend(ax - 2, ay - 2, 100, 100, 0xFFFFFF, 150);                    // light frame
+            gfx_blend_gv(ax - 3, ay - 3, 102, 102, 0xFFFFFF, 0xDCEBFA, 190, 150, 5, 5);   // light frame
             gfx_gradient_v(ax, ay, 96, 96, avatar_top[col], avatar_bot[col]);
-            gfx_blend(ax, ay, 96, 40, 0xFFFFFF, 55);                                // gloss
+            gfx_blend(ax, ay, 96, 38, 0xFFFFFF, 34);                                // subtle sheen
+            gfx_blend(ax, ay + 95, 96, 1, 0x000000, 60);
             char ch = prof.name[i][0];
             if (ch >= 'a' && ch <= 'z') ch -= 32;
             gfx_char_scaled(ax + 48 - 16 + 2, ay + 48 - 32 + 2, (unsigned char)ch, 0x0B1B2B, 4);   // shadow
             gfx_char_scaled(ax + 48 - 16, ay + 48 - 32, (unsigned char)ch, 0xFFFFFF, 4);
             gfx_text_glow(tx + (TILE_W - gfx_text_width(prof.name[i])) / 2, ty + 120, prof.name[i], 0xFFFFFF);
-            if (prof.pwhash[i]) { const char* t = "Password"; gfx_text(tx + (TILE_W - gfx_text_width(t)) / 2, ty + 140, t, 0xBFD8F0, -1); }
+            if (prof.pwhash[i]) { const char* t = "Password"; gfx_text_glow(tx + (TILE_W - gfx_text_width(t)) / 2, ty + 140, t, 0xBFD8F0); }
         }
     }
-    int by = TILES_Y + TILE_H + 26;
     if (mode == 0) {
         if (sel < (int)prof.count) {
             if (prof.pwhash[sel]) {
                 gfx_text_glow(cx - 150, by + 5, "Password:", 0xFFFFFF);
                 field(cx - 70, by, 220, pw, true, true);
-                glass_button(cx + 160, by, 80, 26, "Go", pressed == 1);
-                if (badpw) gfx_text_glow(cx - gfx_text_width("That password is not correct.") / 2, by + 36, "That password is not correct.", 0xFFB0A0);
+                glass_button(cx + 160, by, 80, 26, "Go", pressed == 1, true);
+                if (badpw) {
+                    const char* e = "That password is not correct.";
+                    int ew = gfx_text_width(e) + 36, ex = cx - ew / 2;
+                    gfx_blend_gv(ex, by + 32, ew, 26, 0xFF9080, 0xB02818, 110, 140, 5, 5);   // error pill
+                    gfx_blend(ex + 4, by + 32, ew - 8, 1, 0xFFD0C8, 180);
+                    gfx_blend(ex + 4, by + 57, ew - 8, 1, 0x400800, 150);
+                    gfx_blend_gv(ex + 8, by + 38, 14, 14, 0xFFFFFF, 0xFFD8D0, 230, 230, 5, 5);
+                    gfx_char(ex + 11, by + 37, '!', 0xB02818, -1);
+                    gfx_text_glow(ex + 28, by + 37, e, 0xFFE8E4);
+                }
             } else {
-                glass_button(cx - 60, by, 120, 30, "Log On", pressed == 1);
+                glass_button(cx - 60, by, 120, 30, "Log On", pressed == 1, true);
             }
             if (prof.count > 1) {
                 const char* rm = "Remove profile";
@@ -185,16 +265,15 @@ static void lo_draw(int sel, int mode, const char* pw, const char* newname, cons
         }
     } else {
         int px = cx - 190, py = by - 8, pw_ = 380, ph = 190;
-        gfx_blend_gv(px, py, pw_, ph, 0x3C6EA8, 0x0C2038, 225, 240, 5, 5);
-        gfx_blend(px + 3, py + 1, pw_ - 6, 40, 0xFFFFFF, 30);
-        gfx_blend(px + 4, py, pw_ - 8, 1, 0xFFFFFF, 190);
+        glass_panel(px, py, pw_, ph, 215, 240);
         gfx_text_glow(px + 20, py + 14, "New profile", 0xFFFFFF);
+        gfx_blend(px + 16, py + 36, pw_ - 32, 1, 0xFFFFFF, 50);
         gfx_text_glow(px + 20, py + 56, "Name:", 0xFFFFFF);
         field(px + 130, py + 50, 220, newname, false, focus == 0);
         gfx_text_glow(px + 20, py + 94, "Password:", 0xFFFFFF);
         field(px + 130, py + 88, 220, newpw, true, focus == 1);
-        gfx_text(px + 130, py + 118, "(optional, leave empty for none)", 0xBFD8F0, -1);
-        glass_button(px + 100, py + 146, 80, 28, "Create", pressed == 4);
+        gfx_text_glow(px + 62, py + 118, "(optional, leave empty for none)", 0xBFD8F0);
+        glass_button(px + 100, py + 146, 80, 28, "Create", pressed == 4, true);
         glass_button(px + 200, py + 146, 80, 28, "Cancel", pressed == 5);
     }
     glass_button(24, gfx_h - 56, 130, 30, "Shut Down...", pressed == 2);
@@ -204,7 +283,7 @@ void gdlg_logon() {
     bool old_listen = mouse_listening;
     mouse_listening = true;
     prof_load();
-    gfx_wallpaper_make();
+    cfg_apply_wallpaper();
     int sel = (int)prof.last;
     int mode = 0, focus = 0;
     char pw[16]; pw[0] = 0;
@@ -291,8 +370,13 @@ void gdlg_logon() {
         }
         if (cancel) { mode = 0; redraw = true; }
         if (go && sel < (int)prof.count) {
-            if (prof.pwhash[sel] && hash_pw(pw) != prof.pwhash[sel]) { badpw = true; pw[0] = 0; beep(220, 8); redraw = true; }
-            else done = true;
+            if (prof.pwhash[sel] && ticks < lock_until) { badpw = true; pw[0] = 0; beep(220, 8); redraw = true; }      // locked: do not even check
+            else if (prof.pwhash[sel] && !pw_verify(sel, pw)) {
+                badpw = true; crypto_secure_wipe(pw, sizeof(pw)); beep(220, 8); redraw = true;
+                if (++fails >= 3) { unsigned int s = 1u << (fails - 3 > 5 ? 5 : fails - 3); lock_until = ticks + 100 * s; }   // 1,2,4,..32 s
+            } else {
+                fails = 0; lock_until = 0; crypto_secure_wipe(pw, sizeof(pw)); prof_save(); done = true;
+            }
         }
         if (shut) {
             int r = gdlg_shutdown(0);
@@ -305,6 +389,6 @@ void gdlg_logon() {
     scopy(gdlg_user, prof.name[sel], 16);
     prof.last = (unsigned int)sel;
     prof_save();
-    beep(784, 8);
+    // (no beep when logging on)
     mouse_listening = old_listen;
 }

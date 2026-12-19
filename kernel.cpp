@@ -2,8 +2,13 @@
 #include "gfx.h"
 #include "gfx_text.h"
 #include "gfx_shell.h"
+#include "gfx_crypto.h"
+#include "gfx_assist.h"
+#include "gfx_net.h"
+#include "gfx_fat.h"
 #include "gfx_dlg.h"
 #include "gfx_task.h"
+#include "gfx_net.h"
 
 // ---- text-mode emulation inside the pixel screen ----
 volatile unsigned short* text_buf = (volatile unsigned short*)0xb8000;
@@ -147,6 +152,7 @@ const char keymap_shift[58] = {
 };
 
 bool shift_held = false;
+bool ctrl_held = false;     // true while a Ctrl key is down (read by the Code editor for Ctrl+S, Ctrl+F ...)
 bool extended = false;
 
 struct IDTEntry {
@@ -170,11 +176,14 @@ volatile int key_head = 0;
 volatile int key_tail = 0;
 
 extern "C" void keyboard_stub();
+// Crypto library (gfx_crypto.cpp): every key press / mouse packet feeds its random number pool with the exact CPU time.
+extern "C" void crypto_entropy_event(unsigned int source);
 
 extern "C" void keyboard_handler() {
     unsigned char status = inb(0x64);
     if ((status & 0x01) && !(status & 0x20)) {
         unsigned char scancode = inb(0x60);
+        crypto_entropy_event(1);            // 1 = keyboard (timing is entropy for the CSPRNG)
         int next = (key_head + 1) % 64;
         if (next != key_tail) {
             key_buffer[key_head] = scancode;
@@ -230,6 +239,7 @@ extern "C" void mouse_handler() {
     unsigned char status = inb(0x64);
     if ((status & 0x01) && (status & 0x20)) {
         unsigned char data = inb(0x60);
+        crypto_entropy_event(2);            // 2 = mouse
         if (mouse_cycle == 0 && !(data & 0x08)) {
             mouse_cycle = 0;
         } else {
@@ -558,6 +568,8 @@ char read_key_raw() {
             extended = true;
         } else if (extended) {
             extended = false;
+            if (scancode == 0x1D) { ctrl_held = true; }
+            if (scancode == 0x9D) { ctrl_held = false; }
             if (scancode == 0x48) {
                 return 1;
             }
@@ -589,6 +601,10 @@ char read_key_raw() {
             shift_held = true;
         } else if (scancode == 0xAA || scancode == 0xB6) {
             shift_held = false;
+        } else if (scancode == 0x1D) {
+            ctrl_held = true;
+        } else if (scancode == 0x9D) {
+            ctrl_held = false;
         } else if (scancode == 0x01) {
             return 27;
         } else if (scancode < 58) {
@@ -628,6 +644,8 @@ char poll_key() {
     }
     if (extended) {
         extended = false;
+        if (scancode == 0x1D) { ctrl_held = true; return 0; }
+        if (scancode == 0x9D) { ctrl_held = false; return 0; }
         if (scancode == 0x48) {
             return 1;
         }
@@ -665,6 +683,8 @@ char poll_key() {
         shift_held = false;
         return 0;
     }
+    if (scancode == 0x1D) { ctrl_held = true; return 0; }
+    if (scancode == 0x9D) { ctrl_held = false; return 0; }
     if (scancode == 0x01) {
         return 27;
     }
@@ -1718,7 +1738,283 @@ void api_set_color(unsigned char color) {
     g_term->color = color;
 }
 
-const char* program_names[6] = {"hello", "countdown", "guess", 0, 0, 0};
+const char* program_names[6] = {"hello", "countdown", "guess", "evil", 0, 0};
+
+// =====================================================================================================================
+// SECURITY (step 1): programs run in RING 3 (user mode). See docs/security-lesson-1.md for a line-by-line explanation.
+// =====================================================================================================================
+#define USER_BASE 0x400000u              // the only memory a program may touch: 0x400000 .. 0x41FFFF (128 KB: code + stack)
+#define USER_END  0x420000u
+#define PAGE_DIR_ADDR 0x3F8000u          // page directory, then two page tables right after it (kernel_sec.asm uses PAGE_DIR)
+#define PT0_ADDR      0x3F9000u          // covers 0x000000-0x3FFFFF  (4 KB pages)
+#define PT1_ADDR      0x3FA000u          // covers 0x400000-0x7FFFFF  (4 KB pages): the user window lives here
+
+struct GdtEntry {                        // one 8-byte descriptor of the Global Descriptor Table
+    unsigned short limit_low;
+    unsigned short base_low;
+    unsigned char base_mid;
+    unsigned char access;                // present, privilege level (ring), type
+    unsigned char granularity;           // high 4 bits of the limit + flags (4 KB units, 32-bit)
+    unsigned char base_high;
+} __attribute__((packed));
+
+struct GdtPointer { unsigned short limit; unsigned int base; } __attribute__((packed));
+
+struct Tss {                             // Task State Segment: the CPU only uses esp0/ss0 (and iomap) for us
+    unsigned int link, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
+    unsigned int eax, ecx, edx, ebx, esp, ebp, esi, edi;
+    unsigned int es, cs, ss, ds, fs, gs, ldt;
+    unsigned short trap, iomap;
+} __attribute__((packed));
+
+GdtEntry g_gdt[6];
+GdtPointer g_gdt_ptr;
+extern "C" Tss g_tss;
+Tss g_tss;
+
+extern "C" int enter_user(unsigned int entry, unsigned int user_esp);
+extern "C" void leave_user(int code);
+extern "C" void paging_off();
+extern "C" void paging_on();
+extern "C" char etext[];                        // end of the kernel's code (linker symbol)
+#define PAGE_DIR_K 0x3FB000u            // kernel-only page directory (always on); kernel_sec.asm knows this address
+#define PT0_K      0x3FC000u
+extern "C" void syscall_stub();
+extern "C" unsigned int isr_table[32];
+
+bool g_user_running = false;             // a ring 3 program is (supposed to be) running right now
+const char* g_prog_name = "";
+void* g_user_shadow = 0;                 // the text screen of the window that runs the program
+
+static void gdt_set(int i, unsigned int base, unsigned int limit, unsigned char access, unsigned char gran) {
+    g_gdt[i].limit_low = limit & 0xFFFF;
+    g_gdt[i].base_low = base & 0xFFFF;
+    g_gdt[i].base_mid = (base >> 16) & 0xFF;
+    g_gdt[i].access = access;
+    g_gdt[i].granularity = ((limit >> 16) & 0x0F) | (gran & 0xF0);
+    g_gdt[i].base_high = (base >> 24) & 0xFF;
+}
+
+void idt_gate(int number, unsigned int handler, unsigned char type_attr) {
+    idt[number].offset_low = handler & 0xFFFF;
+    idt[number].selector = 0x08;
+    idt[number].zero = 0;
+    idt[number].type_attr = type_attr;
+    idt[number].offset_high = (handler >> 16) & 0xFFFF;
+}
+
+// Builds the page tables (but does NOT turn paging on: that only happens while a program runs).
+static void build_page_tables() {
+    unsigned int* pd = (unsigned int*)PAGE_DIR_ADDR;
+    unsigned int* pt0 = (unsigned int*)PT0_ADDR;
+    unsigned int* pt1 = (unsigned int*)PT1_ADDR;
+    for (unsigned int i = 0; i < 1024; i++) {
+        pt0[i] = (i << 12) | 0x03;                       // present + writable, SUPERVISOR only
+        pt1[i] = (0x400000u + (i << 12)) | 0x03;
+    }
+    for (unsigned int i = 0; i < (USER_END - USER_BASE) / 4096; i++) {
+        pt1[i] |= 0x04;                                  // the user window: bit 2 = ring 3 may use it
+    }
+    pd[0] = PT0_ADDR | 0x03;
+    pd[1] = PT1_ADDR | 0x07;                             // (the directory entry needs the user bit too)
+    for (unsigned int i = 2; i < 1024; i++) {
+        pd[i] = (i << 22) | 0x83;                        // 4 MB page, identity, present+writable+big page, supervisor only
+        if (i >= 16) {
+            pd[i] |= 0x18;                               // above 64 MB (screen memory, hardware): do not cache
+        }
+    }
+    // The always-on KERNEL tables: like the above but page 0 is NOT mapped (NULL pointer = instant fault), nothing is user-accessible,
+    // and the kernel's code pages are read-only.
+    unsigned int* pdk = (unsigned int*)PAGE_DIR_K;
+    unsigned int* ptk = (unsigned int*)PT0_K;
+    unsigned int text_lo = 0x210000u, text_hi = ((unsigned int)etext) & ~0xFFFu;
+    for (unsigned int i = 0; i < 1024; i++) {
+        unsigned int a = i << 12;
+        ptk[i] = a | 0x03;
+        if (a >= text_lo && a < text_hi) ptk[i] = a | 0x01;      // present, read-only
+    }
+    ptk[0] = 0;                                                  // page 0 (the real-mode vector table) is not mapped
+    pdk[0] = PT0_K | 0x03;
+    pdk[1] = 0x400000u | 0x83;                                   // 4 MB .. 8 MB: plain supervisor page (the user window is only in the user tables)
+    for (unsigned int i = 2; i < 1024; i++) {
+        pdk[i] = (i << 22) | 0x83;
+        if (i >= 16) pdk[i] |= 0x18;
+    }
+}
+
+// ---- "XIE STOP" screen: instead of rebooting silently, say WHAT went wrong (so it can be fixed), then wait for a key and restart.
+static void hex8(char* d, unsigned int v) { const char* h = "0123456789ABCDEF"; for (int i = 0; i < 8; i++) d[i] = h[(v >> (28 - i * 4)) & 15]; d[8] = 0; }
+static void stop_screen(const char* why, unsigned int a, unsigned int b, unsigned int c) {
+    asm volatile ("cli");
+    if (gfx_ok) {
+        char l[64]; int y = 40;
+        gfx_fill(0, 0, 1024, 768, 0x00AA0000);
+        gfx_text(40, y, "XIE STOP - the system hit a fatal error and must restart", 0xFFFFFF, -1); y += 32;
+        gfx_text(40, y, why, 0xFFFF80, -1); y += 32;
+        const char* nm[3] = { "EIP / caller : ", "address/error: ", "extra        : " };
+        unsigned int v[3] = { a, b, c };
+        for (int i = 0; i < 3; i++) { int n = 0; while (nm[i][n]) { l[n] = nm[i][n]; n++; } hex8(l + n, v[i]); gfx_text(40, y, l, 0xFFFFFF, -1); y += 20; }
+        y += 16;
+        gfx_text(40, y, "Please tell the developer these numbers. Press any key to restart.", 0xFFFFFF, -1);
+        gfx_flip();
+        for (;;) { if (inb(0x64) & 1) { inb(0x60); break; } }
+    }
+    reboot_now();
+}
+
+// ---- stack protector (gcc -fstack-protector-strong): a secret "canary" sits between a function's buffers and its return address.
+// If a buffer overflow overwrites it, the check at the end of the function fails and we reboot instead of letting the attacker
+// steer the CPU. The canary is random per boot; its lowest byte is 0 so string-copy overflows cannot copy it correctly.
+extern "C" {
+unsigned int __stack_chk_guard = 0x00000AFF;           // (replaced by a random value in seed_canary() right after start-up)
+void __stack_chk_fail() {
+    stop_screen("Stack overflow detected (stack canary was changed)", (unsigned int)__builtin_return_address(0), 0, 0);
+    for (;;) { asm volatile ("cli; hlt"); }
+}
+}
+__attribute__((no_stack_protector)) static void seed_canary() {
+    unsigned int lo, hi;
+    asm volatile ("rdtsc" : "=a"(lo), "=d"(hi));         // the cycle counter adds a little extra entropy at this early point
+    unsigned int t[2] = { lo, hi };
+    crypto_random_add(t, sizeof(t));
+    unsigned int g = 0;
+    crypto_random(&g, sizeof(g));
+    __stack_chk_guard = (g & 0xFFFFFF00u) | 0x00u;
+}
+
+void init_security() {
+    // the GDT: 0 null, 1 kernel code (ring 0), 2 kernel data, 3 user code (ring 3), 4 user data, 5 TSS
+    gdt_set(0, 0, 0, 0, 0);
+    gdt_set(1, 0, 0xFFFFF, 0x9A, 0xCF);
+    gdt_set(2, 0, 0xFFFFF, 0x92, 0xCF);
+    gdt_set(3, 0, 0xFFFFF, 0xFA, 0xCF);
+    gdt_set(4, 0, 0xFFFFF, 0xF2, 0xCF);
+    unsigned char* t = (unsigned char*)&g_tss;
+    for (unsigned int i = 0; i < sizeof(Tss); i++) {
+        t[i] = 0;
+    }
+    g_tss.ss0 = 0x10;                                    // the kernel stack segment used when ring 3 is interrupted
+    g_tss.esp0 = 0x3F0000;                               // (enter_user sets the real value)
+    g_tss.iomap = sizeof(Tss);                           // no I/O permission bitmap: ring 3 may not use ANY port
+    gdt_set(5, (unsigned int)&g_tss, sizeof(Tss) - 1, 0x89, 0x00);
+    g_gdt_ptr.limit = sizeof(g_gdt) - 1;
+    g_gdt_ptr.base = (unsigned int)g_gdt;
+    asm volatile (
+        "lgdt %0\n"
+        "ljmp $0x08, $1f\n"
+        "1:\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "mov %%ax, %%ss\n"
+        : : "m"(g_gdt_ptr) : "ax", "memory");
+    asm volatile ("ltr %%ax" : : "a"((unsigned short)0x28));
+    build_page_tables();
+    for (int i = 0; i < 32; i++) {
+        idt_gate(i, isr_table[i], 0x8E);                 // CPU exceptions: ring 0 only
+    }
+    idt_gate(0x80, (unsigned int)syscall_stub, 0xEE);    // 0xEE = like 0x8E but ring 3 is ALLOWED to use this door
+}
+
+static const char* const exception_names[32] = {
+    "divide error", "debug", "NMI", "breakpoint", "overflow", "bound range", "invalid instruction", "no FPU",
+    "double fault", "coprocessor", "bad TSS", "segment not present", "stack fault", "protection fault (privileged or illegal)",
+    "page fault (forbidden memory)", "reserved", "FPU error", "alignment", "machine check", "SIMD error",
+    "virtualization", "control protection", "reserved", "reserved", "reserved", "reserved", "reserved", "reserved",
+    "reserved", "reserved", "security", "reserved"
+};
+
+static void print_hex(Terminal& term, unsigned int v) {
+    term.print("0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        unsigned int d = (v >> shift) & 0xF;
+        term.put_char(d < 10 ? '0' + d : 'a' + (d - 10));
+    }
+}
+
+// Called when a ring 3 program must die (crash or misbehaviour). Reports in the terminal, then returns to run_program.
+static void kill_user(const char* why, unsigned int eip, bool with_addr, unsigned int addr, unsigned int err) {
+    unsigned char old_color = g_term->color;
+    g_term->color = 0x0c;
+    g_term->print("\nProgram crashed: ");
+    g_term->print(g_prog_name);
+    g_term->print(" - ");
+    g_term->print(why);
+    g_term->print("\n  at instruction ");
+    print_hex(*g_term, eip);
+    if (with_addr) {
+        g_term->print(", touching address ");
+        print_hex(*g_term, addr);
+        g_term->print((err & 2) ? " (write)" : " (read)");
+    }
+    g_term->print("\nThe operating system is fine: only the program was stopped.\n");
+    g_term->color = old_color;
+    g_user_running = false;
+    leave_user(-1);
+}
+
+// regs[0..7] = edi esi ebp esp ebx edx ecx eax (pushad), regs[8] = vector, regs[9] = error code, regs[10..12] = eip cs eflags
+extern "C" void exception_handler(unsigned int* regs) {
+    unsigned int vec = regs[8], err = regs[9], eip = regs[10], cs = regs[11];
+    if ((cs & 3) == 3 && g_user_running) {
+        unsigned int cr2 = 0;
+        if (vec == 14) {
+            asm volatile ("mov %%cr2, %0" : "=r"(cr2));
+        }
+        kill_user(exception_names[vec & 31], eip, vec == 14, cr2, err);
+    }
+    { unsigned int cr2 = 0; asm volatile ("mov %%cr2, %0" : "=r"(cr2)); stop_screen(exception_names[vec & 31], eip, vec == 14 ? cr2 : err, vec); }   // a fault inside the kernel itself
+}
+
+static bool user_range_ok(unsigned int p, unsigned int len) {
+    return p >= USER_BASE && p < USER_END && len <= USER_END - p;
+}
+
+// int 0x80: regs[7] = eax = system call number (and the return value), regs[4] = ebx = argument
+extern "C" void syscall_handler(unsigned int* regs) {
+    unsigned int num = regs[7], arg = regs[4];
+    if (num == 0) {                                      // exit(code)
+        g_user_running = false;
+        leave_user((int)arg);
+    } else if (num == 1) {                               // print(string): NEVER trust the pointer a program gives us
+        char buf[65];
+        unsigned int total = 0;
+        bool done = false;
+        while (!done && total < 4096) {
+            unsigned int n = 0;
+            while (n < 64) {
+                unsigned int addr = arg + total + n;
+                if (!user_range_ok(addr, 1)) {
+                    kill_user("gave the kernel a bad pointer", regs[8], true, addr, 0);
+                }
+                char c = *(char*)addr;
+                if (c == 0) {
+                    done = true;
+                    break;
+                }
+                buf[n] = c;
+                n++;
+            }
+            buf[n] = 0;
+            g_term->print(buf);
+            total += n;
+        }
+    } else if (num == 2) {
+        g_term->put_char((char)arg);
+    } else if (num == 3) {
+        regs[7] = (unsigned int)(int)api_read_key();
+    } else if (num == 4) {
+        print_number(*g_term, arg);
+    } else if (num == 5) {
+        regs[7] = api_get_ticks();
+    } else if (num == 6) {
+        g_term->color = (unsigned char)arg;
+    } else {
+        regs[7] = (unsigned int)-1;                      // unknown system call
+    }
+}
 
 void run_program(Terminal& term, const char* name) {
     int slot = -1;
@@ -1733,22 +2029,20 @@ void run_program(Terminal& term, const char* name) {
     }
 
     unsigned char* source = (unsigned char*)(0x3E0000 + slot * 2048);
-    unsigned char* target = (unsigned char*)0x400000;
+    unsigned char* target = (unsigned char*)USER_BASE;
+    for (unsigned int i = 0; i < USER_END - USER_BASE; i++) {    // wipe the program window: nothing of an earlier program stays
+        target[i] = 0;
+    }
     for (int i = 0; i < 2048; i++) {
         target[i] = source[i];
     }
 
     g_term = &term;
-    API api;
-    api.print = api_print;
-    api.put_char = api_put_char;
-    api.read_key = api_read_key;
-    api.print_number = api_print_number;
-    api.get_ticks = api_get_ticks;
-    api.set_color = api_set_color;
-
-    void (*entry)(API*) = (void (*)(API*))0x400000;
-    entry(&api);
+    g_prog_name = program_names[slot];
+    g_user_shadow = (void*)text_buf;
+    g_user_running = true;
+    enter_user(USER_BASE, USER_END - 16);                        // returns when the program exits or is killed
+    g_user_running = false;
 }
 
 void init_tasks() {
@@ -2039,10 +2333,132 @@ void run_wc(Terminal& term, const char* name) {
     term.print(" characters\n");
 }
 
+// Runs the crypto library self test (gfx_crypto_test.cpp) and returns a text report.
+extern "C" int crypto_selftest(char* report, int capacity);
+
+// Network commands (net, ping, nslookup, httpget) live in gfx_net.cpp; it prints through this small helper.
+Terminal* net_term = 0;
+void net_print(const char* text) {
+    if (net_term) net_term->print(text);
+}
+
+// ---- encrypted files: "lock /Documents/a.txt" -> a.txt.xvlt (XChaCha20-Poly1305, key from your password via Argon2id); "unlock" reverses it
+static void read_password(Terminal& term, char* buf, int max) {
+    int n = 0;
+    for (;;) {
+        char c = read_key();
+        if (c == '\n') break;
+        if (c == '\b') { if (n > 0) { n--; term.print("\b \b"); } continue; }
+        if (c >= 32 && c < 127 && n < max - 1) { buf[n++] = c; term.print("*"); }
+    }
+    buf[n] = 0;
+    term.print("\n");
+}
+// Same thing for the Terminal's own files (the ones you make with edit/append/save): "lock notes" -> "notes.xvlt", "unlock notes.xvlt" -> "notes".
+static void vault_file_cmd(Terminal& term, bool lock, const char* name) {
+    int slot = find_file(name);
+    if (slot < 0) { term.print("No such file. (Terminal files have short names; for the data drive use a path like /Documents/a.txt)\n"); return; }
+    unsigned int size = files[slot].size;
+    int nl = 0; while (name[nl]) nl++;
+    char outn[16]; int on = 0;
+    if (lock) {
+        if (nl > 10) { term.print("The name is too long to add .xvlt (10 letters at most).\n"); return; }
+        for (int i = 0; i < nl; i++) outn[on++] = name[i];
+        const char* ext = ".xvlt"; for (int j = 0; ext[j]; j++) outn[on++] = ext[j];
+    } else {
+        if (nl > 5 && str_equal(name + nl - 5, ".xvlt")) { for (int i = 0; i < nl - 5; i++) outn[on++] = name[i]; }
+        else { term.print("That is not a .xvlt file.\n"); return; }
+    }
+    outn[on] = 0;
+    if (find_file(outn) >= 0) { term.print("A file named "); term.print(outn); term.print(" already exists. Remove it first (rm).\n"); return; }
+    if (size == 0 || files[slot].data == 0) { term.print("The file is empty.\n"); return; }
+    if (lock && size + VAULT_OVERHEAD > FILE_MAX) { term.print("The file is too big to lock (limit about 16 KB).\n"); return; }
+    char pw[64]; char pw2[64];
+    term.print("Password: "); read_password(term, pw, 64);
+    if (pw[0] == 0) { term.print("Cancelled.\n"); return; }
+    if (lock) {
+        term.print("Again:    "); read_password(term, pw2, 64);
+        if (!str_equal(pw, pw2)) { term.print("The passwords differ. Nothing was changed.\n"); crypto_secure_wipe(pw, 64); crypto_secure_wipe(pw2, 64); return; }
+        crypto_secure_wipe(pw2, 64);
+    }
+    unsigned int outsize = lock ? size + VAULT_OVERHEAD : (size >= VAULT_OVERHEAD ? size - VAULT_OVERHEAD : 0);
+    unsigned char* out = (unsigned char*)kmalloc(outsize + 8);
+    if (!out || outsize == 0) { term.print("Not a valid vault file, or out of memory.\n"); crypto_secure_wipe(pw, 64); if (out) kfree(out); return; }
+    term.print(lock ? "Encrypting (about a second)...\n" : "Decrypting (about a second)...\n");
+    int rc = lock ? vault_seal((const uint8_t*)files[slot].data, size, pw, out) : vault_open((const uint8_t*)files[slot].data, size, pw, out);
+    crypto_secure_wipe(pw, 64);
+    if (rc < 0 || (lock && rc == 0)) {
+        term.print(lock ? "Encryption failed.\n" : "Wrong password, or the file was changed. Nothing was written.\n");
+        kfree(out); return;
+    }
+    int ns = create_file(outn);
+    if (ns < 0) { term.print("No free file slot (16 files at most).\n"); kfree(out); return; }
+    files[ns].data = (char*)out; files[ns].size = outsize;
+    // the original goes away (its memory is wiped first)
+    crypto_secure_wipe(files[slot].data, size);
+    kfree(files[slot].data); files[slot].data = 0; files[slot].size = 0; files[slot].used = false;
+    term.print(lock ? "Locked: " : "Unlocked: "); term.print(outn); term.print("   (the original was removed; run save to keep it on the disk)\n");
+}
+static void vault_cmd(Terminal& term, bool lock, const char* path) {
+    if (path[0] != '/') { vault_file_cmd(term, lock, path); return; }
+    if (!fat_ok()) { term.print("No data drive.\n"); return; }
+    int pl = 0; while (path[pl]) pl++;
+    if (pl < 2 || pl > 200 || path[0] != '/') { term.print("Use a Terminal file name (like notes) or a full path (like /Documents/notes.txt)\n"); return; }
+    FatEntry e;
+    if (!fat_resolve(path, &e) || e.size == 0 || e.size > 4u * 1024 * 1024) { term.print("File not found, empty, or bigger than 4 MB.\n"); return; }
+    char pw[64]; char pw2[64];
+    term.print("Password: "); read_password(term, pw, 64);
+    if (pw[0] == 0) { term.print("Cancelled.\n"); return; }
+    if (lock) {
+        term.print("Again:    "); read_password(term, pw2, 64);
+        if (!str_equal(pw, pw2)) { term.print("The passwords differ. Nothing was changed.\n"); crypto_secure_wipe(pw, 64); crypto_secure_wipe(pw2, 64); return; }
+        crypto_secure_wipe(pw2, 64);
+    }
+    unsigned int size = e.size;
+    unsigned char* plain = (unsigned char*)kmalloc(size + 4);
+    unsigned char* box = (unsigned char*)kmalloc(size + VAULT_OVERHEAD + 4);
+    if (!plain || !box) { term.print("Out of memory.\n"); crypto_secure_wipe(pw, 64); return; }
+    unsigned int got = 0;
+    if (lock) {
+        if (!fat_read_file(path, plain, size, &got) || got != size) term.print("Read error.\n");
+        else {
+            term.print("Encrypting (about a second)...\n");
+            char outp[224]; int i = 0; while (path[i]) { outp[i] = path[i]; i++; }
+            const char* ext = ".xvlt"; for (int j = 0; ext[j]; j++) outp[i++] = ext[j]; outp[i] = 0;
+            if (vault_seal(plain, size, pw, box) <= 0) term.print("Encryption failed.\n");
+            else if (!fat_write_file(outp, box, size + VAULT_OVERHEAD)) term.print("Could not write the .xvlt file.\n");
+            else {
+                // check that the new file really opens before touching the original
+                unsigned int g2 = 0;
+                if (fat_read_file(outp, box, size + VAULT_OVERHEAD, &g2) && g2 == size + VAULT_OVERHEAD && vault_open(box, g2, pw, plain) >= 0) {
+                    fat_delete(&e);
+                    term.print("Locked. The original was deleted; the encrypted copy is "); term.print(outp); term.print("\n");
+                } else term.print("Verification failed: the original was kept.\n");
+            }
+        }
+    } else {
+        if (size < VAULT_OVERHEAD || !fat_read_file(path, box, size, &got) || got != size) term.print("Not a valid vault file.\n");
+        else {
+            term.print("Decrypting (about a second)...\n");
+            if (vault_open(box, size, pw, plain) < 0) term.print("Wrong password, or the file was changed. Nothing was written.\n");
+            else {
+                char outp[224]; int i = 0; while (path[i]) { outp[i] = path[i]; i++; }
+                if (i > 5 && str_equal(path + i - 5, ".xvlt")) { i -= 5; outp[i] = 0; } else { const char* ext = ".dec"; for (int j = 0; ext[j]; j++) outp[i++] = ext[j]; outp[i] = 0; }
+                if (fat_write_file(outp, plain, size - VAULT_OVERHEAD)) { fat_delete(&e); term.print("Unlocked: "); term.print(outp); term.print("\n"); }
+                else term.print("Could not write the output file.\n");
+            }
+        }
+    }
+    crypto_secure_wipe(pw, 64);
+    crypto_secure_wipe(plain, size);
+    kfree(plain); kfree(box);
+}
+
 void run_command(Terminal& term, const char* command) {
     if (command[0] == 0) {
         return;
     }
+    net_term = &term;
 
     if (str_equal(command, "help")) {
         term.print("Commands:\n");
@@ -2050,8 +2466,11 @@ void run_command(Terminal& term, const char* command) {
         term.print(" mem alloc free N memtest history calc <a> <op> <b>\n");
         term.print(" ls touch write append edit cat rm save load disk\n");
         term.print(" cp <a> <b>   mv <a> <b>   find <text>   wc <file>\n");
+        term.print(" net   ping <host>   nslookup <name>   httpget <host> <path> [port]\n");
         term.print(" programs run <name>   tasks spawn <name> kill <name>\n");
         term.print(" beep beep <hz> tune sound on/off sound mouse reboot\n");
+        term.print(" lock <file>, unlock <file>   (encrypt / decrypt a file with a password; file = name or /path)\n");
+    term.print(" cryptotest   (checks the crypto library against official test vectors)\n");
         term.print(" Tip: press Tab to finish a command or file name.\n");
     } else if (str_equal(command, "clear")) {
         term.clear();
@@ -2373,12 +2792,35 @@ void run_command(Terminal& term, const char* command) {
         reboot_now();
     } else if (starts_with(command, "calc ")) {
         run_calc(term, command + 5);
+    } else if (str_equal(command, "cryptotest")) {
+        term.print("Running crypto self test (takes about a second)...\n");
+        char report[1024];
+        crypto_selftest(report, 1024);
+        term.print(report);
     } else if (str_equal(command, "green")) {
         term.color = 0x0a;
         term.print("Text is now green.\n");
     } else if (starts_with(command, "echo ")) {
         term.print(command + 5);
         term.print("\n");
+    } else if (str_equal(command, "security")) {
+        term.print("XIE security status (honest version)\n");
+        term.print(" [on ] log-on passwords: Argon2id + salt + lockout\n");
+        term.print(" [on ] kernel stack canary (random each boot)\n");
+        term.print(" [on ] paging: kernel code read-only, NULL page unmapped\n");
+        term.print(" [on ] Terminal programs run in ring 3 (sandbox)\n");
+        term.print(" [on ] encrypted files: lock / unlock\n");
+        term.print(net_up() ? " [on ] network: online (DHCP)\n" : " [off] network: offline\n");
+        term.print(" [off] GUI apps still run in ring 0 (no sandbox for them yet)\n");
+        term.print(" [off] no TLS: https:// is refused, http:// is NOT encrypted\n");
+        term.print(" [off] no VPN, no firewall, no whole-disk encryption\n");
+        term.print("See docs/security.md for details.\n");
+    } else if (starts_with(command, "lock ")) {
+        vault_cmd(term, true, command + 5);
+    } else if (starts_with(command, "unlock ")) {
+        vault_cmd(term, false, command + 7);
+    } else if (net_command(command, net_print)) {
+        // handled by the network stack (net / ping / nslookup / httpget)
     } else {
         term.print("Unknown command: ");
         term.print(command);
@@ -3115,13 +3557,13 @@ void run_notes(Terminal& term) {
     }
 }
 
-const int NUM_COMMANDS = 39;
+const int NUM_COMMANDS = 47;
 const char* command_names[NUM_COMMANDS] = {
     "help", "clear", "about", "hi", "credits", "uptime", "ticks", "green", "echo",
     "mem", "alloc", "free", "memtest", "history", "calc", "ls", "touch", "write",
     "append", "edit", "cat", "rm", "save", "load", "disk", "programs", "run",
     "tasks", "spawn", "kill", "beep", "tune", "sound", "mouse", "reboot",
-    "cp", "mv", "find", "wc"
+    "cp", "mv", "find", "wc", "cryptotest", "security", "lock", "unlock", "net", "ping", "nslookup", "httpget"
 };
 
 void tab_complete(Terminal& term, char* buffer, int& length) {
@@ -4041,6 +4483,10 @@ extern "C" void kt_cleanup(void* shadow) {
     if (shadow == 0) {
         return;
     }
+    if (g_user_running && shadow == g_user_shadow) {     // the window of a running program was closed: stop it
+        g_user_running = false;
+        paging_off();
+    }
     for (int i = 1; i < 4; i++) {
         if (tasks[i].used && (void*)tasks[i].screen == shadow) {
             asm volatile ("cli");
@@ -4418,11 +4864,17 @@ extern "C" void kmain() {
     init_heap();
     init_files();
     init_tasks();
+    init_security();
     init_interrupts();
+    seed_canary();
+    g_security.sandbox = 1; g_security.encryption = 1; g_security.note[0] = 0;
+    { const char* nt = "Argon2id log-on, canary, read-only kernel"; int q = 0; while (nt[q] && q < 47) { g_security.note[q] = nt[q]; q++; } g_security.note[q] = 0; }
+    paging_on();                      // from here on page 0 is unmapped and the kernel code is read-only
     if (gfx_ok) {
         gfx_cursor_show(true);
         gdlg_boot_splash();
         gdlg_logon();
+        g_security.network = net_up() ? 2 : (net_present() ? 1 : 0);
         gfx_shell_main(term);
     } else {
         run_boot_animation(term);

@@ -1,0 +1,28 @@
+<html><head><title>Styles</title>
+<link rel="stylesheet" href="style.css">
+<style>
+.red { color: red; }
+.big { font-size: 24px; }
+.blue-bg { background-color: #cfe3ff; padding: 6px 12px; margin: 8px 0; }
+.boxed { border: 3px solid #336699; padding: 10px; margin: 12px 40px; width: 50%; }
+.row span { margin-left: 20px; }
+#idrule { color: #0a7a30; font-weight: bold; }
+ul.menu li { color: #7a3000; }
+.hidden { display: none; }
+</style></head>
+<body>
+<h1>Styles</h1>
+<p class="red">Red text from a class rule.</p>
+<p class="big">24 px text is drawn with the double size font.</p>
+<p class="blue-bg">Background colour with padding and margin.</p>
+<div class="boxed">A box 50% wide with a 3 px border.</div>
+<p id="idrule">Selected by id.</p>
+<p class="hidden">You should NOT see this (display: none).</p>
+<div class="box"><p>Descendant selector: div.box p is dark red.</p></div>
+<ul class="menu"><li>menu one<li>menu two</ul>
+<div style="width: 300px; margin: 0 auto; background-color: #e8ffe8; border: 1px solid #208020; text-align: center">A 300 px box centred with margin: 0 auto</div>
+<p style="color: #8030c0; background-color: #f0e4ff">Inline style attribute: rgb colour and background.</p>
+<p style="color: rgb(200, 80, 0)">Colour given as rgb(200, 80, 0).</p>
+<p>Fonts only come in two sizes (<span style="font-size:13px">13px</span>, <span style="font-size:26px">26px</span>).</p>
+<p><a href="index.html">Back</a></p>
+</body></html>

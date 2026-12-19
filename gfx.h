@@ -77,8 +77,11 @@ void gfx_blend_gv(int x, int y, int w, int h, unsigned int c0, unsigned int c1, 
 // palette picture with alpha: pal = 256 entries of 0xAARRGGBB, px = w*h palette indexes
 void gfx_icon(int x, int y, const unsigned int* pal, const unsigned char* px, int w, int h);
 void gfx_wallpaper_make();                                // renders the aurora wallpaper once (call at start-up)
+void gfx_wallpaper_set_preset(int p);                     // 0 aurora, 1..5 colour gradients (Settings)
+void gfx_wallpaper_from_pixels(const unsigned int* src, int w, int h, int stride);   // a picture as wallpaper
 void gfx_wallpaper_blit(int x, int y, int w, int h);      // copies a part of it to the back buffer
 void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s);   // glyph made of s*s pixel blocks
+void gfx_blit_scaled(int dx, int dy, int dw, int dh, const unsigned int* src, int sw, int sh, int sstride);   // stretched picture (video frames)
 void gfx_text_glow(int x, int y, const char* s, unsigned int fg);   // text with a soft dark outline (readable on glass)
 
 #endif

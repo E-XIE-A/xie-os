@@ -1,92 +1,80 @@
-# XIE
+# XIE — a hobby operating system
 
-A small operating system written from scratch in x86 assembly and C++, built by me.
-It boots in QEMU, runs in 32-bit protected mode, and has a desktop with a mouse,
-a file system on a virtual disk, and several apps.
+XIE is a small operating system written from scratch in **x86 assembly and C++**. It boots on a PC (or in the QEMU emulator) into a **1024x768 Windows Vista / Aero-style desktop** with a log-on screen, a Start menu, draggable windows, and a handful of apps: files, text editor, pictures, music and video player, paint, games and more.
+
+> **Honest note: this OS was built with heavy help from Claude, an AI assistant made by Anthropic.** The author directed the project, tested it and made the design decisions; much of the code and documentation was written together with Claude. XIE is a learning project, not a production system.
+
+> **Older versions** of this README described an 800x600 "Windows 2000" look. That is gone. XIE is now 1024x768 and Vista-styled.
 
 ## Features
 
-- Bootloader in assembly: loads the kernel from disk using BIOS LBA reads, sets up a GDT, and switches to 32-bit protected mode
-- Interrupts: IDT, remapped PIC, 100 Hz timer, PS/2 keyboard and mouse drivers
-- Memory manager: free-list heap allocator (kmalloc / kfree) with block merging, about 27 MB of heap
-- Multitasking: timer-driven round-robin scheduler with context switching
-- File system: 16 files of up to 16 KB each, saved to an ATA data disk with PIO reads and writes
-- Programs: small separate programs loaded into memory at runtime through an API table
-- PC speaker sound through the PIT
-- Pixel-graphics desktop (800x600, 32-bit colour) in a Windows 2000 style: desktop icons, taskbar with a dino Start button, Start menu, quick launch, clock, boot splash, log on screen, and a Shut Down dialog. Drawing uses Bochs VBE (BGA) with a linear framebuffer, the 8x16 font read from VGA font memory, and a back buffer. If pixel mode is not available it falls back to the text-mode desktop
-- Window manager: draggable windows with gradient title bars, minimize and close buttons, and taskbar buttons
-- Windowed apps: Calculator, System Info, Paint, and Minesweeper
-- Text apps (Notes, Files, Terminal, Snake, Settings) run unchanged as real windows. Each one is a cooperative coroutine with its own stack and 80x25 screen buffer, so several can be open at once, and the title-bar X closes them cleanly
-- Smooth rendering: graphics code built with -O2, SSE framebuffer copies when the CPU has them, and dirty-rectangle repainting so dragging a window only redraws the area that changed
-- Text editor with arrow keys, Home, End, Delete, Page Up and Down, scrolling, and a status bar
-- Files app: create, rename, copy, and delete with keyboard or mouse
-- Settings: four color themes, custom OS name, sound, and pointer speed, saved to disk
-- Terminal with command history, Tab completion, and commands such as ls, cp, mv, find, wc, edit, run, spawn, and mem
-- Snake game with speed and color menu
+- Own boot loader, kernel, window manager, and drivers (no libraries, no host OS underneath)
+- 1024x768, 32-bit colour (VBE graphics), translucent "glass" window style, smooth dirty-rectangle redrawing
+- Vista-style **log-on screen** with several profiles and optional passwords
+- Start menu, taskbar, desktop icons, draggable windows, minimize / close
+- **FAT32 data drive** (the same format Windows reads), with a **Files** app: copy, cut, paste, rename, delete, drag and drop
+- **Media Player**: WAV music and `.xvd` video (made from MP3/MP4 etc. by a helper script), Sound Blaster 16 sound
+- **Pictures**: BMP and baseline JPEG viewer (from-scratch JPEG decoder), set wallpaper
+- Notepad, Calculator, Clock/Calendar, Paint, Snake, Minesweeper, Terminal, Task Manager, Settings, Help, System Info
+- Settings are saved to the data drive (`/System/settings.txt`)
+- Experimental: boots from a **BIOS USB stick** (see [docs/usb-boot.md](docs/usb-boot.md))
 
-## Build and run
+## Quick start
 
-Needs NASM, a 32-bit capable GCC, ld, and QEMU. On Windows, build inside WSL Ubuntu:
+You need: Windows with **WSL** (Ubuntu) for building, **QEMU** for running, and **Python 3**.
 
-    sudo apt install build-essential nasm
-    bash build.sh
+1. Install the tools in WSL: `sudo apt install nasm g++ binutils python3`
+2. Build (in WSL):
+   ```
+   cd /mnt/c/XIE
+   bash build.sh
+   ```
+   This makes `os.img` (boot sector + kernel + 3 tiny demo programs).
+3. Make the data drive (first time, or when you change media): `python tools/pack_media.py`  
+   (needs `ffmpeg` only if you add MP3/MP4 etc.; see [docs/drive.md](docs/drive.md))
+4. Run in PowerShell:
+   - `.\run.ps1` — normal QEMU run (OS disk + data drive + sound card)
+   - `.\run-usb.ps1` — run from the single-disk USB-style image `xie-usb.img`
 
-Run with QEMU:
+**Heads-up:** `run.ps1` was not present in the copy of the folder this documentation was written from; only `run-usb.ps1` was. If you don't have `run.ps1`, the in-OS Help says QEMU needs the data drive as the third IDE drive: `-drive format=raw,file=xie-drive.vhd,if=ide,index=2`, plus `-m 64` and `-device sb16,audiodev=snd0` for sound. Check `run-usb.ps1` for a working example of the audio flags.
 
-    qemu-system-x86_64 -m 64 -drive format=raw,file=os.img,if=ide,index=0 -drive format=raw,file=disk.img,if=ide,index=1 -audiodev dsound,id=snd0 -machine pcspk-audiodev=snd0
+Always shut down from the Start menu so the data drive is written properly.
 
-build.sh creates an empty disk.img the first time. Click inside the QEMU window to
-capture the mouse, and press Ctrl+Alt+G to release it.
+## Documentation
 
-## Memory map
-
-| Address  | Use                              |
-|----------|----------------------------------|
-| 0x07C00  | Boot sector                      |
-| 0x10000  | Kernel (128 KB area)             |
-| 0x30000  | Loadable programs (2 KB each)    |
-| 0x400000 | Where a program runs             |
-| 0x500000 | Heap start, up to 0x2000000      |
-| 0xB8000  | VGA text screen (text fallback)  |
-| 0x2100000| Pixel back buffer (800x600x4)    |
-
-## Data disk layout
-
-| Sector   | Use                                             |
-|----------|-------------------------------------------------|
-| 0        | File table (names, sizes)                       |
-| 1        | Settings (theme, OS name, sound, pointer speed) |
-| 2 and up | File data, 32 sectors (16 KB) per file          |
+| File | What's in it |
+|---|---|
+| [docs/apps.md](docs/apps.md) | Every app and its keyboard shortcuts |
+| [docs/drive.md](docs/drive.md) | The FAT32 data drive, adding files, supported formats |
+| [docs/usb-boot.md](docs/usb-boot.md) | Booting from a USB stick (**experimental**) |
+| [docs/architecture.md](docs/architecture.md) | Boot flow, memory map, window manager |
+| [docs/media-player.md](docs/media-player.md) | Media Player details (some parts are from an older version; see note inside) |
 
 ## Screenshots
 
-![Log on](screenshots/win2k-logon.png)
-![Desktop](screenshots/win2k-desktop.png)
-![Start menu](screenshots/win2k-startmenu.png)
-![Windows](screenshots/win2k-windows.png)
-![Calculator](screenshots/win2k-calculator.png)
-![System Info](screenshots/win2k-sysinfo.png)
-![Terminal](screenshots/win2k-terminal.png)
-![Shut Down](screenshots/win2k-shutdown.png)
-![Several apps at once](screenshots/win2k-multi-apps.png)
-![Notes and Terminal](screenshots/win2k-notes-terminal.png)
+Screenshots go in [`docs/screenshots/`](docs/screenshots/) (for example `vista-desktop.png`, `vista-logon.png`, `vista-startmenu.png`, `vista-windows.png`). Some older screenshots exist in the project's `shots/` folder. This README doesn't embed images itself; add them with `![desktop](docs/screenshots/vista-desktop.png)` once you copy them in.
 
-## Project files
+## Known limitations
 
-- boot.asm: bootloader
-- kernel_entry.asm: interrupt stubs and kernel entry
-- kernel.cpp: the kernel and the text-mode apps
-- gfx.cpp, gfx.h: pixel graphics library (BGA mode, font, primitives, cursor)
-- gfx_shell.cpp: desktop, taskbar, and Start menu
-- gfx_win.cpp, gapp_*.cpp: window manager and the Calculator, System Info, Paint, and Minesweeper apps
-- gfx_dlg.cpp: boot splash, log on, and shut down dialogs
-- gfx_text.cpp: draws a text app's screen into a pixel window
-- gfx_task.cpp, gapp_textwin.cpp: coroutines and window glue that let the text apps run side by side
-- gfx_assets1.cpp, gfx_assets2.cpp: icons and the dino logo
-- api.h, prog_entry.asm, hello.cpp, countdown.cpp, guess.cpp: loadable programs
-- build.sh: build script
+- **No networking** at all.
+- **No USB drivers.** On real hardware the keyboard and mouse only work if the BIOS emulates PS/2 for USB devices; storage is reached through BIOS calls.
+- **USB boot is experimental and untested on real hardware.** It has only been run in QEMU.
+- **No PNG** and **no progressive JPEG** (baseline JPEG and BMP only).
+- **No real multitasking:** apps are windows that the window manager redraws and ticks (once a second); there are no separate processes for them.
+- Needs **legacy BIOS / CSM** boot, not UEFI.
+- Audio needs a Sound Blaster 16 (QEMU `-device sb16`).
+- Fixed 64 MB RAM layout; kernel image limited to 393,216 bytes.
+- The old text-mode apps (Notes, Terminal, Snake...) still exist inside windows.
 
-## What I learned
+## Credits
 
-Real-mode and protected-mode switching, BIOS disk services, interrupt handling,
-memory allocation, hardware ports, and building a simple file system and GUI from nothing.
+Built by the XIE author with Claude (Anthropic). Source link in the in-OS About topic: github.com/E-XIE-A/xie-os.
+
+
+## Security and boot update
+* Two-stage boot loader that loads the kernel above 1 MB (`docs/boot.md`): room to grow to about 1 MB.
+* Log-on passwords are Argon2id with salts and a lockout; profiles also live on the data drive so USB-only boots keep them.
+* Kernel hardening: stack canary, always-on paging, read-only kernel code, unmapped NULL page.
+* Terminal commands `lock <path>` / `unlock <path>` encrypt and decrypt files with a password.
+* The Web app can load plain `http://` pages over the network card; `https://` is refused until TLS exists.
+* Read `docs/security.md` for the honest list of what is and is not protected.

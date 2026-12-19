@@ -1,0 +1,13 @@
+Welcome to XIE!
+
+This is Notepad. Type here, then press Save and give the file a name.
+Files you save go to the Documents folder unless you type a full path
+such as /Music/notes.txt.
+
+Things to try:
+  - Files: open Music and double-click a song to play it.
+  - Files: open Pictures and double-click a picture.
+  - Drag a file onto a folder to move it.
+  - Clock: see the date and the calendar.
+
+XIE keeps your files on a FAT32 drive, the same format Windows uses.

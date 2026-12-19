@@ -1,0 +1,39 @@
+<html><head><title>Typography</title>
+<style>
+body { background-color: #ffffff; }
+.right { text-align: right; }
+.mid { text-align: center; }
+</style></head>
+<body>
+<h1>Heading 1 (big)</h1>
+<h2>Heading 2 (big)</h2>
+<h3>Heading 3</h3>
+<h4>Heading 4</h4>
+<h5>Heading 5</h5>
+<h6>Heading 6</h6>
+<p>This is a normal paragraph. It has enough words in it that it must wrap onto several lines, because the
+window is only about nine hundred pixels wide and every letter is eight pixels wide. The browser breaks the lines at spaces.</p>
+<p>Inline styles: <b>bold</b>, <strong>strong</strong>, <u>underlined</u>, <s>struck out</s>, <em>emphasis</em>,
+<code>code(1)</code>, <kbd>Ctrl</kbd>, <mark>marked</mark> and a <a href="index.html">link back to the index</a>.
+Visited links get another colour.</p>
+<p class="right">This paragraph is aligned to the right.</p>
+<p class="mid">This paragraph is centred.</p>
+<p align="center"><font color="#c02020">Old style font tag in red</font>, <font color="blue">and in blue</font>.</p>
+<blockquote>A block quote. It is indented and has a bar on the left. Quotes are used for text that comes from somebody else.</blockquote>
+<pre>
+A pre block keeps   its spaces
+and its line breaks.
+    int main() { return 0; }
+</pre>
+<hr>
+<h3>Entities and characters</h3>
+<p>&lt;tag&gt; &amp; &quot;quotes&quot; &copy; &reg; &trade; &euro; &pound; &deg; &plusmn; &times; &divide; &hellip; &mdash; &ndash;
+&#65;&#66;&#67; &#x41;&#x42;&#x43; &laquo;guillemets&raquo; &bull; &rarr; &larr;</p>
+<p>Accents: caf&eacute; ni&ntilde;o &uuml;ber &ouml;l na&iuml;ve fa&ccedil;ade. Raw UTF-8: café – “quoted” … ✓</p>
+<p>An unknown entity &doesnotexist; and a broken one &amp stay as text.</p>
+<h3>Unclosed tags are fixed</h3>
+<p>First paragraph
+<p>Second paragraph (the first one was never closed)
+<p><b>Bold that is never closed
+<p>and this paragraph still works.
+</body></html>

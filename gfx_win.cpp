@@ -4,7 +4,9 @@
 #include "gfx_vista.h"
 
 static const GApp* const apps[GA_COUNT] = { &gapp_calc, &gapp_sysinfo, &gapp_paint, &gapp_mines,
-    &gapp_notes, &gapp_files, &gapp_terminal, &gapp_snake, &gapp_settings };
+    &gapp_notes, &gapp_files, &gapp_terminal, &gapp_snake, &gapp_settings, &gapp_media, &gapp_explorer,
+    &gapp_notepad, &gapp_pictures, &gapp_clock, &gapp_taskmgr, &gapp_control, &gapp_help,
+    &gapp_code, &gapp_image, &gapp_video, &gapp_browser, &gapp_assist };
 
 static GWin wins[GA_COUNT];       // one window slot per app
 static bool minimized[GA_COUNT];  // true = hidden by its [_] button
@@ -29,6 +31,7 @@ static int capture_app = -1;      // app that got a client click and keeps recei
 #define CAP_MAX_W 28
 #define CAP_CLOSE_W 48
 #define TASKBAR_Y (GFX_HT - 40)
+#define SHADOW 9                  // soft drop shadow around every window (pixels)
 
 // ---- damage rectangles ----
 // Whenever something on screen changes, the window manager remembers WHICH part of the screen changed (a "dirty
@@ -113,7 +116,7 @@ static int front_app() {
 }
 
 // damage helpers for one window
-static void dmg_win(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x, w->y, w->w, w->h); }
+static void dmg_win(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x - SHADOW, w->y - SHADOW, w->w + 2 * SHADOW, w->h + 2 * SHADOW + 3); }   // (the shadow sticks out)
 static void dmg_client(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x + BORDER, w->y + CLIENT_DY, apps[a]->cw, apps[a]->ch); }
 static void dmg_title(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x, w->y, w->w, CLIENT_DY); }
 static void dmg_taskbar() { gwin_damage_rect(0, TASKBAR_Y, GFX_W, GFX_HT - TASKBAR_Y); }
@@ -155,15 +158,29 @@ const VIcon* gwin_icon(int app) {
     case GA_PAINT: return &vicon_paint;
     case GA_MINES: return &vicon_mines;
     case GA_NOTES: return &vicon_notes;
-    case GA_FILES: return &vicon_files;
+    case GA_FILES: case GA_EXPLORER: return &vicon_files;
     case GA_TERMINAL: return &vicon_terminal;
     case GA_SNAKE: return &vicon_snake;
+    case GA_MEDIA: return &vicon_media;
+    case GA_NOTEPAD: return &vicon_notes;
+    case GA_PICTURES: return &vicon_pictures;
+    case GA_CLOCK: return &vicon_clock;
+    case GA_TASKMGR: return &vicon_taskmgr;
+    case GA_CONTROL: return &vicon_settings;
+    case GA_HELP: return &vicon_help;
+    case GA_CODE: return &vicon_notes;        // (placeholder icons until the real ones are drawn)
+    case GA_IMAGE: return &vicon_paint;
+    case GA_VIDEO: return &vicon_media;
+    case GA_BROWSER: return &vicon_computer;
+    case GA_ASSIST: return &vicon_help;
     default: return &vicon_settings;
     }
 }
 
+static int hov_app = -1, hov_btn = -1;        // caption button under the mouse: window, 0 min / 1 max / 2 close
+
 // one glossy caption button. kind: 0 minimize, 1 maximize (disabled), 2 close
-static void draw_cap(int bx, int by, int bw, int kind, bool active) {
+static void draw_cap(int bx, int by, int bw, int kind, bool active, bool hot) {
     unsigned int top, bot, glow;
     if (kind == 2) { top = 0xE9917D; bot = 0xC23418; glow = 0xFF7A50; }
     else           { top = 0xA9C8E6; bot = 0x3F6FA3; glow = 0x7FC4FF; }
@@ -171,8 +188,9 @@ static void draw_cap(int bx, int by, int bw, int kind, bool active) {
     gfx_blend_gv(bx, by, bw, CAP_H, 0x10202F, 0x10202F, 150, 150, 0, 3);                 // dark outline
     gfx_fill(bx + 1, by + 1, bw - 2, CAP_H - 2, 0x000000);                                  // (solid inside so the gradient is exact)
     gfx_gradient_v(bx + 1, by + 1, bw - 2, CAP_H - 2, top, bot);
-    gfx_blend(bx + 1, by + 1, bw - 2, (CAP_H - 2) / 2, 0xFFFFFF, 70);                       // upper half gloss
-    gfx_blend(bx + 3, by + CAP_H - 6, bw - 6, 4, glow, 90);                                 // glow along the bottom
+    gfx_blend(bx + 1, by + 1, bw - 2, (CAP_H - 2) / 2, 0xFFFFFF, hot ? 60 : 32);            // soft upper highlight
+    gfx_blend(bx + 3, by + CAP_H - 6, bw - 6, 4, glow, hot ? 190 : 70);                     // glow along the bottom (stronger on hover)
+    if (hot) gfx_blend(bx + 1, by + 1, bw - 2, CAP_H - 2, glow, kind == 2 ? 70 : 45);
     int cx = bx + bw / 2, cy = by + CAP_H / 2;
     if (kind == 0) {
         gfx_fill(cx - 5, cy + 2, 11, 4, 0x0B1B2B);
@@ -193,9 +211,23 @@ static void draw_cap(int bx, int by, int bw, int kind, bool active) {
     }
 }
 
+static void draw_shadow(GWin* w, bool active) {      // soft shadow: rings of dark getting fainter with distance, slightly lower than the window
+    int x = w->x, y = w->y + 3, ww = w->w, hh = w->h;
+    for (int d = 1; d <= SHADOW; d++) {
+        int k = SHADOW - d + 1;
+        int al = k * k * (active ? 80 : 46) / (SHADOW * SHADOW);
+        if (al <= 0) continue;
+        gfx_blend(x - d, y - d + 3, 1, hh + 2 * d - 6, 0x000000, al);
+        gfx_blend(x + ww + d - 1, y - d + 3, 1, hh + 2 * d - 6, 0x000000, al);
+        gfx_blend(x - d + 3, y - d, ww + 2 * d - 6, 1, 0x000000, al);
+        gfx_blend(x - d + 3, y + hh + d - 1, ww + 2 * d - 6, 1, 0x000000, al);
+    }
+}
+
 static void draw_frame(GWin* w, bool active) {
     const GApp* a = apps[w->app];
     int x = w->x, y = w->y, ww = w->w, hh = w->h;
+    draw_shadow(w, active);
     // glass: translucent tinted bands around the client area (the client itself is drawn by the app on top)
     unsigned int c0 = active ? 0xB6D8F4 : 0xC4D0DC, c1 = active ? 0x5E98CE : 0x8C9FB2;
     int a0 = active ? 175 : 150, a1 = active ? 150 : 135;
@@ -203,7 +235,15 @@ static void draw_frame(GWin* w, bool active) {
     gfx_blend_gv(x, y + CLIENT_DY, BORDER, hh - CLIENT_DY - BORDER, c1, c1, a1, a1, 0, 0);  // left
     gfx_blend_gv(x + ww - BORDER, y + CLIENT_DY, BORDER, hh - CLIENT_DY - BORDER, c1, c1, a1, a1, 0, 0);   // right
     gfx_blend_gv(x, y + hh - BORDER, ww, BORDER, c1, c1, a1, a1, 0, 5);                     // bottom
-    gfx_blend(x + 3, y + 1, ww - 6, 12, 0xFFFFFF, active ? 55 : 35);                        // sheen on the upper part of the title
+    gfx_blend(x + 3, y + 1, ww - 6, 12, 0xFFFFFF, active ? 30 : 18);                        // soft sheen on the upper part of the title
+    gfx_clip(x + 4, y + 1, ww - 8, CLIENT_DY - 2);                                          // two faint diagonal light streaks (glass reflection)
+    for (int r = 0; r < CLIENT_DY - 2; r++) {
+        int s = (CLIENT_DY - r);
+        gfx_blend(x + ww / 4 + s, y + 1 + r, 34, 1, 0xFFFFFF, active ? 20 : 12);
+        gfx_blend(x + ww / 4 + 60 + s, y + 1 + r, 12, 1, 0xFFFFFF, active ? 14 : 8);
+        gfx_blend(x + (ww * 3) / 4 + s, y + 1 + r, 22, 1, 0xFFFFFF, active ? 14 : 8);
+    }
+    gfx_noclip();
     // outer and inner outline
     gfx_blend(x + 3, y, ww - 6, 1, 0x000000, 150);
     gfx_blend(x + 3, y + hh - 1, ww - 6, 1, 0x000000, 150);
@@ -225,9 +265,9 @@ static void draw_frame(GWin* w, bool active) {
     gfx_text_glow(x + 32, y + 8, a->title, active ? 0xFFFFFF : 0xE8EEF4);
     gfx_noclip();
     // caption buttons
-    btn_min_pos(w, bx, by);   draw_cap(bx, by, CAP_MIN_W, 0, active);
-    btn_max_pos(w, bx, by);   draw_cap(bx, by, CAP_MAX_W, 1, active);
-    btn_close_pos(w, bx, by); draw_cap(bx, by, CAP_CLOSE_W, 2, active);
+    btn_min_pos(w, bx, by);   draw_cap(bx, by, CAP_MIN_W, 0, active, hov_app == w->app && hov_btn == 0);
+    btn_max_pos(w, bx, by);   draw_cap(bx, by, CAP_MAX_W, 1, active, hov_app == w->app && hov_btn == 1);
+    btn_close_pos(w, bx, by); draw_cap(bx, by, CAP_CLOSE_W, 2, active, hov_app == w->app && hov_btn == 2);
 }
 
 // ---- public API ----
@@ -250,6 +290,7 @@ void gwin_open(int app) {
     w->h = a->ch + FRAME_H;
     int n = on_ % 8;
     int x = 90 + 28 * n, y = 50 + 28 * n;
+    if (app == GA_MEDIA) { x = (GFX_W - w->w) / 2; y = 6; }          // the big player opens centred near the top
     if (x + w->w > GFX_W) x = GFX_W - w->w;
     if (y + w->h > TASKBAR_Y) y = TASKBAR_Y - w->h;
     if (x < 0) x = 0;
@@ -295,7 +336,7 @@ void gwin_draw_all() {
         int a = zlist[i];
         if (minimized[a]) continue;
         GWin* w = &wins[a];
-        if (w->x >= rx + rw || w->x + w->w <= rx || w->y >= ry + rh || w->y + w->h <= ry) continue;   // not in the dirty rectangle: skip
+        if (w->x - SHADOW >= rx + rw || w->x + w->w + SHADOW <= rx || w->y - SHADOW >= ry + rh || w->y + w->h + SHADOW + 3 <= ry) continue;   // not in the dirty rectangle: skip
         draw_frame(w, a == front);
         int cx = w->x + BORDER, cy = w->y + CLIENT_DY;
         gfx_clip(cx, cy, apps[a]->cw, apps[a]->ch);
@@ -335,7 +376,25 @@ bool gwin_click(int mx, int my) {
     return true;
 }
 
+static void hover_update(int mx, int my) {            // which caption button is the mouse over? (repaint the title bars when it changes)
+    int na = -1, nb = -1;
+    int a = app_at_point(mx, my);
+    if (a >= 0 && !dragging) {
+        GWin* w = &wins[a];
+        int bx, by;
+        btn_close_pos(w, bx, by); if (inside(mx, my, bx, by, CAP_CLOSE_W, CAP_H)) { na = a; nb = 2; }
+        btn_max_pos(w, bx, by);   if (inside(mx, my, bx, by, CAP_MAX_W, CAP_H))   { na = a; nb = 1; }
+        btn_min_pos(w, bx, by);   if (inside(mx, my, bx, by, CAP_MIN_W, CAP_H))   { na = a; nb = 0; }
+    }
+    if (na == hov_app && nb == hov_btn) return;
+    int oa = hov_app;
+    hov_app = na; hov_btn = nb;
+    if (oa >= 0 && wins[oa].open && !minimized[oa]) dmg_title(oa);
+    if (na >= 0) dmg_title(na);
+}
+
 bool gwin_move(int mx, int my, bool left_down) {
+    hover_update(mx, my);
     if (dragging) {
         if (!left_down) { dragging = false; return false; }
         GWin* w = &wins[drag_app];
