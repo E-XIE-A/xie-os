@@ -1940,6 +1940,22 @@ static void build_page_tables() {
 static void build_pae_tables();
 static bool cpu_has_pae_nx();
 
+// SMEP (Supervisor Mode Execution Prevention): once CR4 bit 20 is set, the CPU refuses to let the kernel (ring 0) run code from a
+// page marked "user". Even if an attacker tricks the kernel into jumping into an app's memory, the CPU stops it. Needs CPUID.7:EBX bit 7.
+int g_smep_on = 0;
+static void enable_smep() {
+    unsigned int a, b, c, d;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    if (a < 7 || !g_nx_on) return;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    if (!(b & (1u << 7))) return;
+    __UINTPTR_TYPE__ cr4;
+    asm volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (__UINTPTR_TYPE__)1 << 20;
+    asm volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    g_smep_on = 1;
+}
+
 // Does the CPU have PAE (64-bit page table entries) and NX (the "no execute" bit)?
 static bool cpu_has_pae_nx() {
     unsigned int a, b, c, d;
@@ -3178,6 +3194,7 @@ void run_command(Terminal& term, const char* command) {
         term.print(" [on ] kernel stack canary (random each boot)\n");
         term.print(" [on ] paging: kernel code read-only, NULL page unmapped\n");
         term.print(g_nx_on ? " [on ] NX: data and stacks can not be run as code (PAE paging)\n" : " [off] NX: this CPU has no PAE/NX\n");
+        term.print(g_smep_on ? " [on ] SMEP: the kernel can not run code from app memory\n" : " [off] SMEP: this CPU does not offer it\n");
         term.print(" [on ] Terminal programs run in ring 3 (sandbox)\n");
         term.print(" [on ] encrypted files: lock / unlock\n");
         term.print(net_up() ? " [on ] network: online (DHCP)\n" : " [off] network: offline\n");
@@ -5265,6 +5282,7 @@ extern "C" void kmain() {
     g_security.sandbox = 1; g_security.encryption = 1; g_security.login_gate = 1; g_security.note[0] = 0;
     { const char* nt = "Argon2id log-on, canary, read-only kernel"; int q = 0; while (nt[q] && q < 47) { g_security.note[q] = nt[q]; q++; } g_security.note[q] = 0; }
     paging_on();                      // from here on page 0 is unmapped and the kernel code is read-only
+    enable_smep();                    // the kernel itself may never run code that sits in a user page
     if (gfx_ok) {
         gfx_cursor_show(true);
         gdlg_boot_splash();

@@ -31,6 +31,9 @@ static int capture_app = -1;      // app that got a client click and keeps recei
 #define CAP_MAX_W 28
 #define CAP_CLOSE_W 48
 #define TASKBAR_Y (GFX_HT - 40)
+#define WA_B (gfx_dark ? GFX_HT : TASKBAR_Y)       // work area: bottom edge (Dark Pro has no bottom bar)
+#define WA_T (gfx_dark ? 40 : 0)                    // top edge (the Dark Pro status bar)
+#define WA_L (gfx_dark ? 60 : 0)                    // left edge (the Dark Pro dock)
 #define SHADOW 9                  // soft drop shadow around every window (pixels)
 
 // ---- damage rectangles ----
@@ -225,7 +228,53 @@ static void draw_shadow(GWin* w, bool active) {      // soft shadow: rings of da
     }
 }
 
+// ---- Dark Pro: flat dark frame with a 1px border, rounded corners and thin silver caption glyphs ----
+static const signed char DK_IN[6] = { 5, 3, 2, 1, 1, 0 };           // how far the outline is pulled in on the first rows (rounded corner)
+static void dk_px_row(int x, int y, int ww, int r, bool bottom, unsigned int col, int hh) {
+    int yy = bottom ? y + hh - 1 - r : y + r;
+    int in = DK_IN[r], prev = r == 0 ? -1 : DK_IN[r - 1];
+    if (r == 0) { gfx_fill(x + in, yy, ww - 2 * in, 1, col); return; }
+    gfx_fill(x + in, yy, prev - in, 1, col);                          // left piece
+    gfx_fill(x + ww - prev, yy, prev - in, 1, col);                   // right piece
+}
+static void draw_frame_dark(GWin* w, bool active) {
+    const GApp* a = apps[w->app];
+    int x = w->x, y = w->y, ww = w->w, hh = w->h;
+    draw_shadow(w, active);
+    unsigned int body = active ? 0x12161B : 0x0E1114, edge = active ? 0x47515D : 0x262D35;
+    for (int r = 0; r < 5; r++) {                                     // body with rounded corners
+        gfx_fill(x + DK_IN[r], y + r, ww - 2 * DK_IN[r], 1, body);
+        gfx_fill(x + DK_IN[r], y + hh - 1 - r, ww - 2 * DK_IN[r], 1, body);
+    }
+    gfx_fill(x, y + 5, ww, hh - 10, body);
+    for (int r = 0; r < 6; r++) { dk_px_row(x, y, ww, r, false, edge, hh); dk_px_row(x, y, ww, r, true, edge, hh); }
+    gfx_fill(x, y + 5, 1, hh - 10, edge);                              // left and right edge
+    gfx_fill(x + ww - 1, y + 5, 1, hh - 10, edge);
+    gfx_fill(x + 1, y + CLIENT_DY - 1, ww - 2, 1, 0x232A32);          // line under the title bar
+    const VIcon* ic = gwin_icon(w->app);
+    gfx_icon(x + 10, y + 8, ic->pal, ic->p16, 16, 16);
+    int bx, by;
+    btn_min_pos(w, bx, by);
+    gfx_clip(x + 32, y + 4, bx - 32 - x - 4 > 0 ? bx - x - 36 : 1, 24);
+    gfx_text(x + 34, y + 8, a->title, active ? 0xC8CDD4 : 0x737C87, -1);
+    gfx_noclip();
+    unsigned int fg = active ? 0xC8CDD4 : 0x6B7480;
+    btn_min_pos(w, bx, by);
+    if (hov_app == w->app && hov_btn == 0) gfx_fill(bx, by, CAP_MIN_W, CAP_H, 0x1F262D);
+    gfx_fill(bx + CAP_MIN_W / 2 - 5, by + 12, 10, 1, fg);
+    btn_max_pos(w, bx, by);
+    if (hov_app == w->app && hov_btn == 1) gfx_fill(bx, by, CAP_MAX_W, CAP_H, 0x1F262D);
+    gfx_rect(bx + CAP_MAX_W / 2 - 4, by + 6, 9, 9, fg);
+    gfx_hline(bx + CAP_MAX_W / 2 - 4, by + 7, 9, fg);
+    btn_close_pos(w, bx, by);
+    bool hc = hov_app == w->app && hov_btn == 2;
+    if (hc) gfx_fill(bx, by, CAP_CLOSE_W, CAP_H, 0x7A2B33);
+    unsigned int cf = hc ? 0xFFFFFF : fg;
+    for (int i = -4; i <= 4; i++) { gfx_pixel(bx + CAP_CLOSE_W / 2 + i, by + 11 + i, cf); gfx_pixel(bx + CAP_CLOSE_W / 2 - i, by + 11 + i, cf); }
+}
+
 static void draw_frame(GWin* w, bool active) {
+    if (gfx_dark) { draw_frame_dark(w, active); return; }
     const GApp* a = apps[w->app];
     int x = w->x, y = w->y, ww = w->w, hh = w->h;
     draw_shadow(w, active);
@@ -294,9 +343,9 @@ void gwin_open(int app) {
     int x = 90 + 28 * n, y = 50 + 28 * n;
     if (app == GA_MEDIA) { x = (GFX_W - w->w) / 2; y = 6; }          // the big player opens centred near the top
     if (x + w->w > GFX_W) x = GFX_W - w->w;
-    if (y + w->h > TASKBAR_Y) y = TASKBAR_Y - w->h;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
+    if (y + w->h > WA_B) y = WA_B - w->h;
+    if (x < WA_L) x = WA_L;
+    if (y < WA_T) y = WA_T;
     w->x = x;
     w->y = y;
     for (int i = 0; i < 16; i++) w->s[i] = 0;
@@ -342,8 +391,10 @@ void gwin_draw_all() {
         draw_frame(w, a == front);
         int cx = w->x + BORDER, cy = w->y + CLIENT_DY;
         gfx_clip(cx, cy, wins[a].cw, wins[a].ch);
+        gfx_set_remap(a != GA_PAINT && a != GA_CODE && a != GA_IMAGE && a != GA_VIDEO && a != GA_MEDIA && a != GA_ASSIST && a != GA_SNAKE && a != GA_TERMINAL && a != GA_NOTES && a != GA_FILES);   // Dark Pro: light colours become dark twins (apps that are already dark, and the Paint canvas, keep their own colours)
         gfx_fill(cx, cy, wins[a].cw, wins[a].ch, C_FACE);      // client background (the glass frame only covers the border)
         if (apps[a]->draw) apps[a]->draw(w, cx, cy);
+        gfx_set_remap(false);
         gfx_noclip();
     }
 }
@@ -363,8 +414,8 @@ static void toggle_max(int a) {
     if (!resizable(a)) return;
     if (!w->maxed) {
         w->rx = w->x; w->ry = w->y; w->rw = w->cw; w->rh = w->ch; w->maxed = true;
-        dmg_win(a); w->x = 0; w->y = 0;
-        set_size(a, GFX_W - FRAME_W, TASKBAR_Y - FRAME_H);       // fills the screen above the taskbar
+        dmg_win(a); w->x = WA_L; w->y = WA_T;
+        set_size(a, GFX_W - WA_L - FRAME_W, WA_B - WA_T - FRAME_H);       // fills the screen above the taskbar
     } else {
         w->maxed = false;
         dmg_win(a); w->x = w->rx; w->y = w->ry;
@@ -429,7 +480,7 @@ bool gwin_move(int mx, int my, bool left_down) {
         if (!left_down) { resizing = false; return false; }
         GWin* w = &wins[resize_app];
         int cw = mx - (w->x + BORDER), ch = my - (w->y + CLIENT_DY);
-        int mw = GFX_W - w->x - FRAME_W, mh = TASKBAR_Y - w->y - FRAME_H;
+        int mw = GFX_W - w->x - FRAME_W, mh = WA_B - w->y - FRAME_H;
         if (cw < 360) cw = 360; if (ch < 240) ch = 240;
         if (cw > mw) cw = mw; if (ch > mh) ch = mh;
         if (cw == w->cw && ch == w->ch) return false;
@@ -442,8 +493,8 @@ bool gwin_move(int mx, int my, bool left_down) {
         int nx = mx - grab_x, ny = my - grab_y;
         if (nx < 70 - w->w) nx = 70 - w->w;
         if (nx > gfx_w - 70) nx = gfx_w - 70;
-        if (ny < 0) ny = 0;
-        if (ny > TASKBAR_Y - 30) ny = TASKBAR_Y - 30;
+        if (ny < WA_T) ny = WA_T;
+        if (ny > WA_B - 30) ny = WA_B - 30;
         if (nx == w->x && ny == w->y) return false;
         dmg_win(drag_app);                   // old position must be repainted ...
         w->x = nx;

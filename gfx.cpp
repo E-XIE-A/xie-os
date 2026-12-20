@@ -235,10 +235,31 @@ void gfx_get_base_clip(int* x, int* y, int* w, int* h) {
     *x = gbx0; *y = gby0; *w = gbx1 - gbx0; *h = gby1 - gby0;
 }
 
+// ---- Dark Pro colour remap ----
+// While gfx_remap is on (the window manager turns it on while an app draws its client area), every colour the app asks for
+// is turned into its dark-theme twin: light greys become near-black, dark text becomes silver, strongly coloured things stay.
+bool gfx_dark = true;
+static bool gfx_remap = false;
+void gfx_set_remap(bool on) { gfx_remap = on && gfx_dark; }
+static inline unsigned int gfxi_rm(unsigned int c) {
+    if (!gfx_remap) return c;
+    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    int lum = (r * 77 + g * 150 + b * 29) >> 8;
+    if (mx - mn > 64) {                                           // strong colours (selection blue, red, green) stay; very dark ones are lightened so text stays readable
+        if (lum >= 100) return c;
+        return (((unsigned)(r + (255 - r) * 140 / 256)) << 16) | (((unsigned)(g + (255 - g) * 140 / 256)) << 8) | (unsigned)(b + (255 - b) * 140 / 256);
+    }
+    int t = 255 - lum;
+    int n = 14 + ((t * t * 55 / 255 + t * 45) / 100) * 198 / 255;  // white -> 14 (near black), light greys stay dark, black -> 212 (silver)
+    return ((unsigned)n << 16) | ((unsigned)(n + 2) << 8) | (unsigned)(n + 5);
+}
+
 // ---- primitives ----
 // Fill one horizontal run of n pixels with colour c (rep stosl = "store EAX into [EDI], ECX times").
 static inline void gfxi_span(unsigned int* d, unsigned int n, unsigned int c) { gfxi_fill_words(d, n, c); }
 void gfx_fill(int x, int y, int w, int h, unsigned int c) {
+    c = gfxi_rm(c);
     int x1 = x + w, y1 = y + h;
     if (x < gcx0) x = gcx0;
     if (y < gcy0) y = gcy0;
@@ -258,6 +279,7 @@ void gfx_fill(int x, int y, int w, int h, unsigned int c) {
     for (int j = y; j < y1; j++, d += GFX_W) gfxi_span(d, n, c);
 }
 void gfx_pixel(int x, int y, unsigned int c) {
+    c = gfxi_rm(c);
     if (x < gcx0 || x >= gcx1 || y < gcy0 || y >= gcy1) return;
     gfxi_back[y * GFX_W + x] = c;
 }
@@ -324,7 +346,7 @@ void gfx_gradient_h(int x, int y, int w, int h, unsigned int c0, unsigned int c1
     int j1 = gcy1 - y; if (j1 > h) j1 = h;
     if (i0 >= i1 || j0 >= j1) return;
     for (int i = i0; i < i1; i++)
-        gfxi_rowbuf[i - i0] = gfx_mix(c0, c1, w > 1 ? i * 256 / (w - 1) : 0);
+        gfxi_rowbuf[i - i0] = gfxi_rm(gfx_mix(c0, c1, w > 1 ? i * 256 / (w - 1) : 0));
     unsigned int n = i1 - i0;
     unsigned int* d = gfxi_back + (y + j0) * GFX_W + (x + i0);
     for (int j = j0; j < j1; j++, d += GFX_W) {
@@ -345,6 +367,7 @@ extern const unsigned char gfx_font_aa_reg[95 * 64];
 extern const unsigned char gfx_font_aa_bold[95 * 64];
 // alpha-blend one antialiased 8x16 glyph (alpha 0..255 per pixel); bg >= 0 fills the cell first
 static void gfxi_aa_char(int x, int y, const unsigned char* a, unsigned int fg, long bg, unsigned int scale = 256) {
+    fg = gfxi_rm(fg); if (bg >= 0) bg = (long)gfxi_rm((unsigned int)bg);
     int r0 = gcy0 - y; if (r0 < 0) r0 = 0;
     int r1 = gcy1 - y; if (r1 > 16) r1 = 16;
     int c0 = gcx0 - x; if (c0 < 0) c0 = 0;
@@ -377,6 +400,7 @@ void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
     if (x >= gcx1 || x + 8 <= gcx0 || y >= gcy1 || y + 16 <= gcy0) return;
     if (ch >= 32 && ch < 127) { gfxi_aa_char(x, y, gfx_font_aa_reg + (ch - 32) * 64, fg, bg); return; }
     if (!gfxi_font_ok) return;
+    fg = gfxi_rm(fg); if (bg >= 0) bg = (long)gfxi_rm((unsigned int)bg);
     const unsigned char* g = gfxi_font + ch * 16;
     int r0 = gcy0 - y; if (r0 < 0) r0 = 0;
     int r1 = gcy1 - y; if (r1 > 16) r1 = 16;
@@ -574,6 +598,7 @@ void gfx_blend(int x, int y, int w, int h, unsigned int c, int a) {
     if (x >= x1 || y >= y1) return;
     if (a >= 256) { gfx_fill(x, y, x1 - x, y1 - y, c); return; }
     if (a <= 0) return;
+    c = gfxi_rm(c);
     for (int j = y; j < y1; j++) {
         unsigned int* d = gfxi_back + j * GFX_W + x;
         for (int i = x; i < x1; i++, d++) *d = VW_MIX(c, *d, a);
@@ -720,17 +745,41 @@ static void wp_aurora() {
     }
 }
 
+const unsigned char* gfx_font_bits(unsigned char ch);
+static void wp_dark() {                                          // Dark Pro wallpaper: near-black radial gradient + a huge faint XIE
+    for (int y = 0; y < GFX_HT; y++) {
+        unsigned int* d = gfxi_wall + y * GFX_W;
+        for (int x = 0; x < GFX_W; x++) {
+            int dx = (x - GFX_W / 2) / 2, dy = (y - GFX_HT * 2 / 5) / 2;
+            int g = wp_glow(dx, dy, 460) * 14 / 256;                // 0..14 of extra light in the middle
+            d[x] = ((unsigned)(11 + g) << 16) | ((unsigned)(13 + g) << 8) | (unsigned)(16 + g + g / 4);
+        }
+    }
+    const int S = 18, LW = 8 * S, GAP = 28, tw = 3 * LW + 2 * GAP;   // each letter is 8x16 blocks of 18 px
+    int ox = (GFX_W - tw) / 2, oy = (GFX_HT - 16 * S) / 2 - 10;
+    static const unsigned char word[3] = { 'X', 'I', 'E' };
+    for (int k = 0; k < 3; k++) {
+        const unsigned char* gl = gfx_font_bits(word[k]);
+        for (int r = 0; r < 16; r++) for (int b = 0; b < 8; b++) {
+            if (!(gl[r] & (0x80 >> b))) continue;
+            for (int j = 0; j < S; j++) {
+                unsigned int* d = gfxi_wall + (oy + r * S + j) * GFX_W + ox + k * (LW + GAP) + b * S;
+                for (int i = 0; i < S; i++) { unsigned int c = d[i]; d[i] = c + 0x060606u; }
+            }
+        }
+    }
+}
 void gfx_wallpaper_make() {                                      // the default wallpaper (once, at start-up)
     if (wp_done) return;
     wp_done = true;
-    wp_aurora();
+    if (gfx_dark) wp_dark(); else wp_aurora();
 }
 // Wallpaper presets: 0 = aurora, 1..5 = smooth colour gradients with a soft glow
 static const unsigned int wp_top[6] = { 0, 0x0A2A6A, 0x083A22, 0x2A0F5A, 0x2B1055, 0x14181E };
 static const unsigned int wp_bot[6] = { 0, 0x58A8F5, 0x6FD08A, 0xC07AE0, 0xFF9A55, 0x56627A };
 void gfx_wallpaper_set_preset(int p) {
     wp_done = true;
-    if (p <= 0 || p > 5) { wp_aurora(); return; }
+    if (p <= 0 || p > 5) { if (gfx_dark) wp_dark(); else wp_aurora(); return; }
     unsigned int t = wp_top[p], b = wp_bot[p];
     for (int y = 0; y < GFX_HT; y++) {
         int f = y * 256 / GFX_HT;

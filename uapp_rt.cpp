@@ -197,6 +197,7 @@ int u_win_count() { UA_MAILBOX->a0 = UASY_WIN_COUNT; return sys(UAS_SYS); }
 const UaSysWin* u_win_at(int i) { UA_MAILBOX->a0 = UASY_WIN_AT; UA_MAILBOX->a1 = i; UA_MAILBOX->a2 = (__INTPTR_TYPE__)&g_uw; return sys(UAS_SYS) == 0 ? &g_uw : 0; }
 void u_win_close(int app) { UA_MAILBOX->a0 = UASY_WIN_CLOSE; UA_MAILBOX->a1 = app; sys(UAS_SYS); }
 void u_set_volume(int v) { UA_MAILBOX->a0 = UASY_SET_VOL; UA_MAILBOX->a1 = v; sys(UAS_SYS); }
+void u_set_look(int dark) { UA_MAILBOX->a0 = UASY_SET_LOOK; UA_MAILBOX->a1 = dark; sys(UAS_SYS); }
 void u_set_tz(int minutes_east, int dst) { UA_MAILBOX->a0 = UASY_SET_TZ; UA_MAILBOX->a1 = minutes_east; UA_MAILBOX->a2 = dst; sys(UAS_SYS); }
 void u_set_mouse(int v) { UA_MAILBOX->a0 = UASY_SET_MOUSE; UA_MAILBOX->a1 = v; sys(UAS_SYS); }
 void u_set_wallpaper(int p) { UA_MAILBOX->a0 = UASY_SET_WALL; UA_MAILBOX->a1 = p; sys(UAS_SYS); }

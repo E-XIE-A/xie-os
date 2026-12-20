@@ -148,13 +148,20 @@ static void prof_remove(int idx) {
 #define TILE_H 168
 #define TILES_Y 232
 
+// Dark Pro helpers: a flat rounded box with a 1px border
+static void dk_box(int x, int y, int w, int h, unsigned int fill, unsigned int border) {
+    gfx_blend_gv(x, y, w, h, border, border, 255, 255, 4, 4);
+    gfx_blend_gv(x + 1, y + 1, w - 2, h - 2, fill, fill, 255, 255, 3, 3);
+}
 static void shadow_rings(int x, int y, int w, int h, int n) {          // soft drop shadow: stacked translucent rounded rects
     for (int k = n; k >= 1; k--) gfx_blend_gv(x - k, y - k + 4, w + 2 * k, h + 2 * k, 0x000814, 0x000814, 8, 8, 5, 5);
 }
 static void glow_rings(int x, int y, int w, int h) {                    // blue glow for the focused / default control
+    if (gfx_dark) return;
     for (int k = 3; k >= 1; k--) gfx_blend_gv(x - k, y - k, w + 2 * k, h + 2 * k, 0x58A8F0, 0x58A8F0, 70 / k, 70 / k, 5, 5);
 }
 static void glass_panel(int x, int y, int w, int h, int a0, int a1) {  // centered glass panel with rounded corners and a subtle highlight
+    if (gfx_dark) { dk_box(x, y, w, h, 0x0E1114, 0x2A323A); return; }
     shadow_rings(x, y, w, h, 12);
     gfx_blend_gv(x, y, w, h, 0x6A9CD4, 0x10284A, a0, a1, 5, 5);
     gfx_blend_gv(x + 3, y + 1, w - 6, 40, 0xFFFFFF, 0xFFFFFF, 26, 0, 4, 0);
@@ -165,6 +172,11 @@ static void glass_panel(int x, int y, int w, int h, int a0, int a1) {  // center
 }
 // glass button for the dark log-on screen; "focus" = default button (blue glow)
 static void glass_button(int x, int y, int w, int h, const char* label, bool pressed, bool focus = false) {
+    if (gfx_dark) {
+        dk_box(x, y, w, h, pressed ? 0x2A323A : 0x171C22, focus ? 0xC8CDD4 : 0x2A323A);
+        gfx_text(x + (w - gfx_text_width(label)) / 2, y + (h - 16) / 2 + (pressed ? 1 : 0), label, 0xE6E9ED, -1);
+        return;
+    }
     if (focus && !pressed) glow_rings(x, y, w, h);
     gfx_blend_gv(x, y, w, h, pressed ? 0x4A74A8 : 0x9CC4EE, pressed ? 0x1A3860 : 0x2E64A8, 235, 245, 4, 4);
     gfx_blend(x + 2, y + 1, w - 4, h / 2 - 1, 0xFFFFFF, pressed ? 14 : 38);
@@ -181,6 +193,13 @@ static int tiles_x0(int n) {                       // n tiles (profiles + the "+
     return (gfx_w - total) / 2;
 }
 static void field(int x, int y, int w, const char* text, bool stars, bool focus) {
+    if (gfx_dark) {
+        dk_box(x, y, w, 26, 0x0B0D10, focus ? 0xC8CDD4 : 0x2A323A);
+        int n2 = slen(text);
+        for (int i = 0; i < n2; i++) gfx_char(x + 7 + i * 8, y + 5, stars ? '*' : (unsigned char)text[i], 0xE6E9ED, -1);
+        if (focus) gfx_vline(x + 7 + n2 * 8, y + 5, 16, 0xC8CDD4);
+        return;
+    }
     if (focus) glow_rings(x, y, w, 26);
     gfx_blend_gv(x, y, w, 26, 0xFFFFFF, 0xE2ECF8, 245, 245, 3, 3);
     unsigned int bc = focus ? 0x2F75B0 : 0x0A1830;
@@ -198,9 +217,9 @@ static void field(int x, int y, int w, const char* text, bool stars, bool focus)
 static void lo_draw(int sel, int mode, const char* pw, const char* newname, const char* newpw, int focus, int pressed, bool badpw) {
     gfx_noclip();
     gfx_wallpaper_blit(0, 0, gfx_w, gfx_h);
-    gfx_blend(0, 0, gfx_w, gfx_h, 0x000814, 70);                 // darker veil so the glass reads well
+    if (!gfx_dark) gfx_blend(0, 0, gfx_w, gfx_h, 0x000814, 70);   // darker veil so the glass reads well
     int cx = gfx_w / 2;
-    int n = (int)prof.count + (prof.count < MAX_PROFILES ? 1 : 0);
+    int n = (int)prof.count;                                     // one computer, your profiles only: no "add profile" tile
     int x0 = tiles_x0(n);
     int by = TILES_Y + TILE_H + 26;
     {   // the big centered glass panel behind everything
@@ -209,14 +228,21 @@ static void lo_draw(int sel, int mode, const char* pw, const char* newname, cons
         int ptop = 60, pbot = (mode == 1) ? by + 214 : by + 110;
         glass_panel(cx - pwid / 2, ptop, pwid, pbot - ptop, 120, 150);
     }
+    if (gfx_dark) {
+        for (int k = 0; k < 3; k++) gfx_char_scaled(cx - 60 + k * 44, 84, (unsigned char)"XIE"[k], 0xE6E9ED, 3);   // big XIE (8x16 glyph at 3x)
+        const char* sub = prof.count > 1 ? "Choose a profile to log on" : "Log on to continue";
+        gfx_text(cx - gfx_text_width(sub) / 2, 150, sub, 0x8A939E, -1);
+    } else {
     gfx_icon(cx - 28, 82, vi_orb_pal, vi_orb_px, 56, 56);
     gfx_text_glow(cx - gfx_text_width("Welcome to XIE") / 2, 150, "Welcome to XIE", 0xFFFFFF);
     gfx_text_glow(cx - gfx_text_width("Choose a profile to log on") / 2, 176, "Choose a profile to log on", 0xDCEBFA);
+    }
     for (int i = 0; i < n; i++) {
         int tx = x0 + i * (TILE_W + TILE_GAP), ty = TILES_Y;
         bool plus = i >= (int)prof.count;
         bool on = (i == sel) && mode == 0;
-        if (on) {
+        if (on && gfx_dark) dk_box(tx, ty, TILE_W, TILE_H, 0x161B21, 0x47515D);
+        else if (on) {
             for (int k = 3; k >= 1; k--) gfx_blend_gv(tx - k, ty - k, TILE_W + 2 * k, TILE_H + 2 * k, 0x58A8F0, 0x58A8F0, 22 / k + 6, 22 / k + 6, 5, 5);
             gfx_blend_gv(tx, ty, TILE_W, TILE_H, 0xBFE0FF, 0x4A8CD8, 105, 80, 5, 5);
             gfx_blend(tx + 4, ty, TILE_W - 8, 1, 0xFFFFFF, 190);
@@ -232,6 +258,12 @@ static void lo_draw(int sel, int mode, const char* pw, const char* newname, cons
             gfx_blend(ax + 24, ay + 44, 48, 8, 0xFFFFFF, 210);
             const char* t = "Add profile";
             gfx_text_glow(tx + (TILE_W - gfx_text_width(t)) / 2, ty + 124, t, 0xFFFFFF);
+        } else if (gfx_dark) {
+            dk_box(ax, ay, 96, 96, 0x1A2026, 0x2A323A);
+            char ch2 = prof.name[i][0]; if (ch2 >= 'a' && ch2 <= 'z') ch2 -= 32;
+            gfx_char_scaled(ax + 48 - 16, ay + 48 - 32, (unsigned char)ch2, 0xC8CDD4, 4);
+            gfx_text(tx + (TILE_W - gfx_text_width(prof.name[i])) / 2, ty + 120, prof.name[i], 0xE6E9ED, -1);
+            if (prof.pwhash[i]) { const char* t = "Password"; gfx_text(tx + (TILE_W - gfx_text_width(t)) / 2, ty + 140, t, 0x6B7480, -1); }
         } else {
             int col = (int)prof.color[i] % 6;
             gfx_blend_gv(ax - 3, ay - 3, 102, 102, 0xFFFFFF, 0xDCEBFA, 190, 150, 5, 5);   // light frame
@@ -255,12 +287,14 @@ static void lo_draw(int sel, int mode, const char* pw, const char* newname, cons
                 if (badpw) {
                     const char* e = "That password is not correct.";
                     int ew = gfx_text_width(e) + 36, ex = cx - ew / 2;
+                    if (gfx_dark) { dk_box(ex, by + 32, ew, 26, 0x2A1519, 0x7A2B33); gfx_text(ex + 28, by + 37, e, 0xE6B8BC, -1); } else {
                     gfx_blend_gv(ex, by + 32, ew, 26, 0xFF9080, 0xB02818, 110, 140, 5, 5);   // error pill
                     gfx_blend(ex + 4, by + 32, ew - 8, 1, 0xFFD0C8, 180);
                     gfx_blend(ex + 4, by + 57, ew - 8, 1, 0x400800, 150);
                     gfx_blend_gv(ex + 8, by + 38, 14, 14, 0xFFFFFF, 0xFFD8D0, 230, 230, 5, 5);
                     gfx_char(ex + 11, by + 37, '!', 0xB02818, -1);
                     gfx_text_glow(ex + 28, by + 37, e, 0xFFE8E4);
+                    }
                 }
             } else {
                 glass_button(cx - 60, by, 120, 30, "Log On", pressed == 1, true);
@@ -350,7 +384,7 @@ void gdlg_logon() {
         if (c == 20 || c == 7) continue;
         bool redraw = false, shut = false, go = false, create = false, cancel = false, remove = false;
         int cx = gfx_w / 2;
-        int n = (int)prof.count + (prof.count < MAX_PROFILES ? 1 : 0);
+        int n = (int)prof.count;
         int x0 = tiles_x0(n);
         int by = TILES_Y + TILE_H + 26;
         if (mode == 0) {

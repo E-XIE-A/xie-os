@@ -10,6 +10,8 @@
 void r3_assist_bg();                                     // gapp_r3_apps.cpp: once a second, keeps the Assistant's reminders running
 #include "gfx_net.h"
 #include "gfx_vista.h"
+#include "gfx_cfg.h"
+#include "gfx_dlg.h"
 
 // ---- things that live in kernel.cpp / gfx_dlg.cpp ----
 extern volatile unsigned int ticks;
@@ -132,7 +134,7 @@ static int menu_height() {
     for (int i = 0; i < MENU_N; i++) h += menu_label[i] ? MENU_ITEM_H : MENU_SEP_H;
     return h;
 }
-static int menu_top() { return TB_Y - 6 - menu_height(); }
+static int menu_top() { return gfx_dark ? 44 : TB_Y - 6 - menu_height(); }
 // y of entry i
 static int menu_entry_y(int i) {
     int y = menu_top() + 7 + 44;
@@ -150,7 +152,7 @@ static int menu_hit(int x, int y) {
     return -1;
 }
 static bool in_menu(int x, int y) {
-    return x >= MX && x < MX + MW && y >= menu_top() && y < TB_Y - 6;
+    return x >= MX && x < MX + MW && y >= menu_top() && y < menu_top() + menu_height();
 }
 
 // ---- state ----
@@ -331,7 +333,8 @@ static bool rects_hit(int ax, int ay, int aw, int ah, int bx, int by, int bw, in
 static void draw_desktop() {
     int rx, ry, rw, rh;
     gfx_get_base_clip(&rx, &ry, &rw, &rh);
-    gfx_wallpaper_blit(0, 0, GFX_W, TB_Y + ORB_UP);
+    gfx_wallpaper_blit(0, 0, GFX_W, gfx_dark ? GFX_HT : TB_Y + ORB_UP);
+    if (gfx_dark) return;                                            // Dark Pro: a clean desktop, apps are in the dock and the XIE menu
     for (int i = 0; i < ICON_COUNT; i++) {
         int cx = icon_x(i), cy = icon_y(i);
         if (!rects_hit(cx - 4, cy, CELL_W + 8, CELL_H, rx, ry, rw, rh)) continue;
@@ -525,6 +528,161 @@ static void draw_menu() {
     }
 }
 
+
+// ================= Dark Pro: top status bar, left dock, flat menu =================
+#define BAR_H 40
+#define DOCK_W 60
+#define DK_BG 0x0B0D10
+#define DK_LINE 0x1C2127
+#define DK_TXT 0xC8CDD4
+#define DK_DIM 0x8A939E
+static int g_hov_dock = -1;                 // dock button under the mouse (see dock_at)
+static bool g_hov_xie = false;
+static const int dock_app[7] = { GA_TERMINAL, GA_EXPLORER, GA_CODE, GA_BROWSER, GA_ASSIST, GA_BEATS, GA_CONTROL };
+static int win_index_of(int app) { int n = gwin_count(); for (int i = 0; i < n; i++) if (gwin_app_at(i) == app) return i; return -1; }
+static int dock_y(int k) { return k == 6 ? GFX_HT - 52 : 52 + k * 48; }
+// which dock button is at (x,y)? 0..6 launchers / settings, 100+k = the k-th extra open window, -1 none
+static int dock_extra_app(int k) {          // k-th open window that has no launcher of its own, or -1
+    int n = gwin_count(), seen = 0;
+    for (int i = 0; i < n; i++) { int a = gwin_app_at(i), is = 0; for (int j = 0; j < 7; j++) if (dock_app[j] == a) is = 1; if (!is) { if (seen == k) return a; seen++; } }
+    return -1;
+}
+static int dock_at(int x, int y) {
+    if (x < 8 || x >= 52 || y < BAR_H) return -1;
+    for (int k = 0; k < 7; k++) if (y >= dock_y(k) && y < dock_y(k) + 40) return k;
+    for (int k = 0; k < 8; k++) { int yy = 52 + 6 * 48 + 14 + k * 48; if (yy + 40 > GFX_HT - 64) break; if (y >= yy && y < yy + 40 && dock_extra_app(k) >= 0) return 100 + k; }
+    return -1;
+}
+static void dk_ln(int x0, int y0, int x1, int y1, unsigned int col) {
+    int dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y0 - y1 : y1 - y0, sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy;
+    for (;;) { gfx_pixel(x0, y0, col); if (x0 == x1 && y0 == y1) break; int e2 = 2 * e; if (e2 >= dy) { e += dy; x0 += sx; } if (e2 <= dx) { e += dx; y0 += sy; } }
+}
+static void dk_ring(int cx, int cy, int r, unsigned int col) {
+    for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) { int d = x * x + y * y; if (d <= r * r + r && d >= r * r - r) gfx_pixel(cx + x, cy + y, col); }
+}
+static void dk_glyph(int k, int cx, int cy, unsigned int col) {      // quiet flat line icons, drawn in code
+    if (k == 0) {                                                    // terminal
+        gfx_rect(cx - 10, cy - 8, 20, 16, col); dk_ln(cx - 6, cy - 3, cx - 3, cy, col); dk_ln(cx - 3, cy, cx - 6, cy + 3, col); gfx_hline(cx, cy + 3, 6, col);
+    } else if (k == 1) {                                             // folder
+        gfx_rect(cx - 10, cy - 8, 8, 4, col); gfx_rect(cx - 10, cy - 5, 20, 13, col);
+    } else if (k == 2) {                                             // code  </>
+        dk_ln(cx - 3, cy - 5, cx - 8, cy, col); dk_ln(cx - 8, cy, cx - 3, cy + 5, col);
+        dk_ln(cx + 3, cy - 5, cx + 8, cy, col); dk_ln(cx + 8, cy, cx + 3, cy + 5, col); dk_ln(cx + 2, cy - 7, cx - 2, cy + 7, col);
+    } else if (k == 3) {                                             // browser (globe)
+        dk_ring(cx, cy, 9, col); gfx_hline(cx - 9, cy, 19, col); gfx_vline(cx, cy - 9, 19, col);
+        for (int y = -9; y <= 9; y++) for (int x = -9; x <= 9; x++) { int d = x * x * 81 + y * y * 16 - 1296; if (d > -110 && d < 110) gfx_pixel(cx + x, cy + y, col); }
+    } else if (k == 4) {                                             // shield
+        static const signed char hw[17] = { 9, 9, 9, 9, 9, 9, 9, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+        gfx_hline(cx - 9, cy - 9, 19, col);
+        for (int r = 1; r < 17; r++) { gfx_pixel(cx - hw[r], cy - 9 + r, col); gfx_pixel(cx + hw[r], cy - 9 + r, col); if (r == 16) gfx_pixel(cx, cy - 9 + r, col); }
+    } else if (k == 5) {                                             // beats: three bars
+        gfx_fill(cx - 8, cy, 4, 8, col); gfx_fill(cx - 2, cy - 8, 4, 16, col); gfx_fill(cx + 4, cy - 4, 4, 12, col);
+    } else {                                                         // gear
+        static const signed char t[8][2] = { {0,-9}, {6,-6}, {9,0}, {6,6}, {0,9}, {-6,6}, {-9,0}, {-6,-6} };
+        dk_ring(cx, cy, 6, col); dk_ring(cx, cy, 2, col);
+        for (int i = 0; i < 8; i++) gfx_fill(cx + t[i][0] - 1, cy + t[i][1] - 1, 3, 3, col);
+    }
+}
+
+// ---- top bar drop-down menus: File / View / Tools ----
+#define ACT_CLOSE_FRONT 300
+#define ACT_LOOK_AERO   301
+#define ACT_NEXT_WALL   302
+struct DdItem { const char* label; int action; };
+static const DdItem dd_file[] = { { "New note", 100 + GA_NOTEPAD }, { "Open Files", 100 + GA_EXPLORER }, { "Close window", ACT_CLOSE_FRONT }, { 0, 0 } };
+static const DdItem dd_view[] = { { "Next wallpaper", ACT_NEXT_WALL }, { "Aero look", ACT_LOOK_AERO }, { 0, 0 } };
+static const DdItem dd_tools[] = { { "Terminal", 100 + GA_TERMINAL }, { "Assistant", 100 + GA_ASSIST }, { "Task Manager", 100 + GA_TASKMGR }, { "Settings", 100 + GA_CONTROL }, { 0, 0 } };
+static const DdItem* const dd_list[3] = { dd_file, dd_view, dd_tools };
+static const char* const dd_name[3] = { "File", "View", "Tools" };
+static const int dd_x[3] = { 76, 124, 180 };
+static int g_dd = -1, g_ddsel = -1;
+#define DD_W 180
+#define DD_ITEM_H 28
+static int dd_count(int d) { int n = 0; while (dd_list[d][n].label) n++; return n; }
+static int dd_height(int d) { return dd_count(d) * DD_ITEM_H + 10; }
+static void dd_damage() { if (g_dd >= 0) gwin_damage_rect(dd_x[g_dd] - 4, BAR_H, DD_W + 8, dd_height(g_dd) + 4); gwin_damage_rect(60, 0, 200, BAR_H); }
+static int dd_title_at(int x, int y) { if (y >= BAR_H) return -1; for (int d = 0; d < 3; d++) if (x >= dd_x[d] - 8 && x < dd_x[d] + gfx_text_width(dd_name[d]) + 8) return d; return -1; }
+static int dd_item_at(int x, int y) {         // item index in the open drop-down, or -1
+    if (g_dd < 0) return -1;
+    int ox = dd_x[g_dd] - 8, oy = BAR_H + 4;
+    if (x < ox || x >= ox + DD_W || y < oy + 5) return -1;
+    int i = (y - oy - 5) / DD_ITEM_H;
+    return i < dd_count(g_dd) ? i : -1;
+}
+static void draw_dropdown() {
+    if (g_dd < 0) return;
+    int ox = dd_x[g_dd] - 8, oy = BAR_H + 4, h = dd_height(g_dd);
+    gfx_fill(ox, oy, DD_W, h, 0x0E1114); gfx_rect(ox, oy, DD_W, h, 0x2A323A);
+    for (int i = 0; i < dd_count(g_dd); i++) {
+        int y = oy + 5 + i * DD_ITEM_H;
+        if (i == g_ddsel) { gfx_fill(ox + 4, y, DD_W - 8, DD_ITEM_H - 2, 0x1A2026); gfx_fill(ox + 4, y + 4, 2, DD_ITEM_H - 10, DK_TXT); }
+        gfx_text(ox + 16, y + 5, dd_list[g_dd][i].label, i == g_ddsel ? 0xE6E9ED : DK_TXT, -1);
+    }
+}
+static void draw_topbar() {
+    gfx_fill(0, 0, GFX_W, BAR_H, DK_BG);
+    gfx_fill(0, BAR_H - 1, GFX_W, 1, DK_LINE);
+    if (g_menu || g_hov_xie) gfx_fill(8, 6, 48, 28, 0x1A2026);
+    gfx_text_bold(18, 12, "XIE", DK_TXT, -1);
+    for (int d = 0; d < 3; d++) {
+        if (g_dd == d) gfx_fill(dd_x[d] - 8, 6, gfx_text_width(dd_name[d]) + 16, 28, 0x1A2026);
+        gfx_text(dd_x[d], 12, dd_name[d], g_dd == d ? 0xE6E9ED : DK_DIM, -1);
+    }
+    // right side, from the right: user, clock, network, VPN, firewall
+    char usr[17]; int un = 0; for (; un < 16 && gdlg_user[un]; un++) { char ch = gdlg_user[un]; usr[un] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch; } usr[un] = 0;
+    char clk[8]; int h24 = (g_clock_h % 12) + (g_clock_pm ? 12 : 0);
+    clk[0] = (char)('0' + h24 / 10); clk[1] = (char)('0' + h24 % 10); clk[2] = ':'; clk[3] = (char)('0' + g_clock_m / 10); clk[4] = (char)('0' + g_clock_m % 10); clk[5] = 0;
+    char net[32] = "eth0 none";
+    if (net_up()) { char ip[16]; net_ip_text(net_ip(), ip); int n = 0; const char* p = "eth0 "; while (*p) net[n++] = *p++; for (int i = 0; ip[i] && n < 30; i++) net[n++] = ip[i]; net[n] = 0; }
+    else if (net_present()) { const char* p = "eth0 no link"; int n = 0; while (*p) { net[n] = *p++; n++; } net[n] = 0; }
+    bool fw = net_present();
+    int x = GFX_W - 18;
+    x -= gfx_text_width(usr); gfx_text_bold(x, 12, usr, DK_TXT, -1); x -= 22;
+    x -= gfx_text_width(clk); gfx_text_bold(x, 12, clk, 0xE6E9ED, -1); x -= 24;
+    x -= gfx_text_width(net); gfx_text(x, 12, net, DK_DIM, -1); x -= 24;
+    x -= gfx_text_width("VPN OFF"); gfx_text(x, 12, "VPN OFF", 0x5F6872, -1); x -= 24;
+    const char* fwt = fw ? "FIREWALL ON" : "FIREWALL n/a";
+    x -= gfx_text_width(fwt); gfx_text(x, 12, fwt, fw ? DK_TXT : DK_DIM, -1);
+    gfx_fill(x - 14, 17, 6, 6, fw ? 0xC8CDD4 : 0x4A525B);
+}
+static void draw_dock() {
+    gfx_fill(0, BAR_H, DOCK_W, GFX_HT - BAR_H, DK_BG);
+    gfx_fill(DOCK_W - 1, BAR_H, 1, GFX_HT - BAR_H, DK_LINE);
+    int nl = 7;
+    for (int k = 0; k < nl; k++) {
+        int y = dock_y(k), a = dock_app[k], wi = win_index_of(a);
+        bool front = wi >= 0 && gwin_is_front(wi);
+        if (g_hov_dock == k) gfx_fill(10, y, 40, 40, 0x161B21);
+        if (front) gfx_rect(10, y, 40, 40, DK_TXT);
+        else if (wi >= 0) gfx_fill(3, y + 17, 3, 6, DK_DIM);
+        dk_glyph(k, 30, y + 20, (front || g_hov_dock == k) ? 0xE6E9ED : DK_DIM);
+    }
+    gfx_fill(18, 52 + 6 * 48 + 4, 24, 1, DK_LINE);
+    for (int k = 0; k < 8; k++) {
+        int yy = 52 + 6 * 48 + 14 + k * 48; if (yy + 40 > GFX_HT - 64) break;
+        int a = dock_extra_app(k); if (a < 0) break;
+        int wi = win_index_of(a); bool front = wi >= 0 && gwin_is_front(wi);
+        if (g_hov_dock == 100 + k) gfx_fill(10, yy, 40, 40, 0x161B21);
+        if (front) gfx_rect(10, yy, 40, 40, DK_TXT); else gfx_fill(3, yy + 17, 3, 6, DK_DIM);
+        const VIcon* ic = gwin_icon(a); gfx_icon(22, yy + 12, ic->pal, ic->p16, 16, 16);
+    }
+}
+static void draw_menu_dark() {
+    int top = menu_top(), h = menu_height();
+    gfx_fill(MX, top, MW, h, 0x0E1114);
+    gfx_rect(MX, top, MW, h, 0x2A323A);
+    gfx_text_bold(MX + 18, top + 15, os_name, DK_TXT, -1);
+    gfx_fill(MX + 10, top + 50, MW - 20, 1, DK_LINE);
+    for (int i = 0; i < MENU_N; i++) {
+        int ey = menu_entry_y(i), ex = MX + 6, ew = MW - 12;
+        if (!menu_label[i]) { gfx_fill(ex + 6, ey + 4, ew - 12, 1, DK_LINE); continue; }
+        if (i == g_msel) { gfx_fill(ex, ey + 1, ew, MENU_ITEM_H - 2, 0x1A2026); gfx_fill(ex, ey + 4, 2, MENU_ITEM_H - 8, DK_TXT); }
+        const VIcon* ic = menu_vicon(i);
+        if (ic) gfx_icon(ex + 12, ey + 7, ic->pal, ic->p16, 16, 16); else power_glyph(ex + 12, ey + 7, i == 22);
+        gfx_text(ex + 40, ey + 7, menu_label[i], i == g_msel ? 0xE6E9ED : DK_TXT, -1);
+    }
+}
+
 // Repaint ONLY the screen rectangle (x,y,w,h): everything is drawn back-to-front (wallpaper, icons, windows,
 // taskbar, Start menu) but the base clip makes every drawing call ignore pixels outside the rectangle.
 // Then only that rectangle is copied to the screen.
@@ -532,8 +690,15 @@ static void paint_region(int x, int y, int w, int h) {
     gfx_set_base_clip(x, y, w, h);
     draw_desktop();
     gwin_draw_all();
+    if (gfx_dark) {
+        if (rects_hit(0, 0, GFX_W, BAR_H, x, y, w, h)) draw_topbar();
+        if (rects_hit(0, BAR_H, DOCK_W, GFX_HT - BAR_H, x, y, w, h)) draw_dock();
+        if (g_menu && rects_hit(MX, menu_top(), MW, menu_height(), x, y, w, h)) draw_menu_dark();
+        if (g_dd >= 0 && rects_hit(dd_x[g_dd] - 8, BAR_H, DD_W, dd_height(g_dd) + 8, x, y, w, h)) draw_dropdown();
+    } else {
     if (rects_hit(0, TB_Y - ORB_UP, GFX_W, TB_H + ORB_UP, x, y, w, h)) draw_taskbar();
     if (g_menu && rects_hit(MX, menu_top(), MW, menu_height(), x, y, w, h)) draw_menu();
+    }
     gfx_reset_base_clip();
     gfx_flip_rect(x, y, w, h);
 }
@@ -575,6 +740,7 @@ static void damage_icon(int i) { gwin_damage_rect(icon_x(i) - 4, icon_y(i) - 3, 
 static void damage_menu() {      // the menu rectangle and the Start button (opening/closing the menu changes both)
     gwin_damage_rect(MX, menu_top(), MW, menu_height());
     gwin_damage_rect(0, TB_Y - ORB_UP, 80, TB_H + ORB_UP);
+    gwin_damage_rect(0, 0, 80, BAR_H);
 }
 // Repaint just the menu entries a and b (highlight moved). The menu is opaque, so drawing it clipped to one entry is enough.
 static void menu_refresh_entry(int i) {
@@ -603,6 +769,13 @@ static void do_action(Terminal& term, int a) {
         open_app(term, a);
     } else if (a < 200) {
         gwin_open(a - 100);
+    } else if (a == ACT_CLOSE_FRONT) {
+        for (int i = 0, n = gwin_count(); i < n; i++) if (gwin_is_front(i)) { gwin_close(gwin_app_at(i)); break; }
+    } else if (a == ACT_LOOK_AERO) {
+        gfx_dark = false; g_cfg.dark = 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all();
+    } else if (a == ACT_NEXT_WALL) {
+        if (g_cfg.wp_preset == 6) g_cfg.wp_preset = 0; else g_cfg.wp_preset = (g_cfg.wp_preset + 1) % 6;
+        gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all();
     } else if (a == ACT_RESTART) {
         do_power(1);
     } else if (a == ACT_SHUTDOWN) {
@@ -627,6 +800,12 @@ static void menu_move(int dir) {
 
 // hover glow: desktop icons, taskbar window buttons, the Start orb
 static void update_hover(int mx, int my) {
+    if (gfx_dark) {
+        int hd = dock_at(mx, my); bool hx = !g_menu && mx >= 8 && mx < 56 && my < BAR_H;
+        if (hd != g_hov_dock) { g_hov_dock = hd; gwin_damage_rect(0, BAR_H, DOCK_W, GFX_HT - BAR_H); }
+        if (hx != g_hov_xie) { g_hov_xie = hx; gwin_damage_rect(0, 0, 80, BAR_H); }
+        return;
+    }
     int hi = -1, ht = -1;
     bool ho = my >= TB_Y - 8 && (mx - (START_X + 28)) * (mx - (START_X + 28)) + (my - (TB_Y + 20)) * (my - (TB_Y + 20)) < 28 * 28;
     if (!g_menu && !ho) {
@@ -683,7 +862,7 @@ void gfx_shell_main(Terminal& term) {
                 int oh = g_clock_h, om = g_clock_m; bool op = g_clock_pm;
                 update_clock();
                 if (oh != g_clock_h || om != g_clock_m || op != g_clock_pm)
-                    gwin_damage_rect(TRAY_X, TB_Y, TRAY_W + 14, TB_H);     // only the clock changed: repaint the tray
+                    { gwin_damage_rect(TRAY_X, TB_Y, TRAY_W + 14, TB_H); gwin_damage_rect(0, 0, GFX_W, BAR_H); }     // only the clock changed: repaint the tray / top bar
                 gwin_tick();                                             // marks the windows that want a repaint
                 r3_assist_bg();                                          // reminders fire even when the Assistant window is closed (its box keeps running, see gapp_r3_apps.cpp)
             }
@@ -691,6 +870,7 @@ void gfx_shell_main(Terminal& term) {
         } else if (c == 6) {
             force = false;
             gfx_cursor_set(mx, my);
+            if (g_dd >= 0) { int it = dd_item_at(mx, my); if (it != g_ddsel) { g_ddsel = it; dd_damage(); } }
             if (g_menu) {
                 int it = menu_hit(mx, my);
                 if (it != -1 && it != g_msel) menu_select(it);
@@ -700,6 +880,12 @@ void gfx_shell_main(Terminal& term) {
             update_hover(mx, my);
         } else if (c == 20) {
             gwin_release(mx, my);
+        } else if (c == 5 && gfx_dark && (g_dd >= 0 || dd_title_at(mx, my) >= 0)) {
+            int it = dd_item_at(mx, my), d = dd_title_at(mx, my), old = g_dd;
+            if (g_dd >= 0 && it >= 0) { action = dd_list[g_dd][it].action; }
+            if (g_dd >= 0) dd_damage();
+            g_dd = (it < 0 && d >= 0 && d != old) ? d : -1; g_ddsel = -1; if (g_menu) { g_menu = false; damage_menu(); }
+            if (g_dd >= 0) dd_damage();
         } else if (c == 5) {
             if (g_menu) {
                 int it = menu_hit(mx, my);
@@ -707,10 +893,17 @@ void gfx_shell_main(Terminal& term) {
                 if (it != -1) { g_menu = false; action = menu_action[it]; }
                 else if (in_menu(mx, my)) { /* banner or separator: stay open */ }
                 else { g_menu = false; }
-            } else if (my >= TB_Y - 8 && (mx - (START_X + 28)) * (mx - (START_X + 28)) + (my - (TB_Y + 20)) * (my - (TB_Y + 20)) < 28 * 28) {
+            } else if (gfx_dark && mx < DOCK_W && my >= BAR_H && dock_at(mx, my) != -1) {
+                int d = dock_at(mx, my), a = d >= 100 ? dock_extra_app(d - 100) : dock_app[d];
+                int wi = win_index_of(a);
+                if (wi >= 0) gwin_focus(wi); else action = 100 + a;
+                gwin_damage_rect(0, BAR_H, DOCK_W, GFX_HT - BAR_H);
+            } else if (gfx_dark && my < BAR_H) {
+                if (mx >= 8 && mx < 56) { g_menu = true; g_msel = 0; damage_menu(); }
+            } else if (!gfx_dark && my >= TB_Y - 8 && (mx - (START_X + 28)) * (mx - (START_X + 28)) + (my - (TB_Y + 20)) * (my - (TB_Y + 20)) < 28 * 28) {
                 g_menu = true; g_msel = 0;                      // clicked the orb
                 damage_menu();
-            } else if (my >= TB_Y) {
+            } else if (!gfx_dark && my >= TB_Y) {
                 if (mx >= QL_X && mx < QL_X + 3 * QL_STEP) {
                     int q = (mx - QL_X) / QL_STEP;
                     if (q == 0) action = 100 + GA_NOTEPAD;
@@ -726,6 +919,8 @@ void gfx_shell_main(Terminal& term) {
                 }
             } else if (gwin_hit(mx, my)) {
                 gwin_click(mx, my);
+            } else if (gfx_dark) {
+                /* empty desktop in Dark Pro: nothing to click */
             } else {
                 int ic = icon_at(mx, my);
                 if (ic != -1) {
@@ -742,6 +937,8 @@ void gfx_shell_main(Terminal& term) {
                     if (old != g_sel) { damage_icon(old); damage_icon(g_sel); }
                 }
             }
+        } else if (g_dd >= 0 && c == 27) {
+            dd_damage(); g_dd = -1;
         } else if (g_menu) {
             if (c == 27 || c == 's' || c == 'S' || c == '\t') { g_menu = false; damage_menu(); }
             else if (c == 1) { menu_move(-1); }
@@ -760,7 +957,7 @@ void gfx_shell_main(Terminal& term) {
             else if (c == 3) { if (g_sel >= 5) g_sel -= 5; }
             else { if (g_sel + 5 < ICON_COUNT) g_sel += 5; }
             if (old != g_sel) { damage_icon(old); damage_icon(g_sel); }
-        } else if (c == '\n') {
+        } else if (c == '\n' && !gfx_dark) {
             action = icon_action[g_sel];
         }
 
@@ -768,6 +965,12 @@ void gfx_shell_main(Terminal& term) {
             if (action < 100) refresh();   // close the menu on screen before a text app opens
             do_action(term, action);
             if (action < 100 || action >= 200) request_full_repaint();   // text apps and dialogs paint over the whole screen
+        }
+        if (gfx_dark) {                                    // keep the dock (open windows) and the top bar (network) up to date
+            static unsigned int dsig = 0, tsig = 0; unsigned int ds = 7, ts = net_up() ? net_ip() | 1u : (net_present() ? 2u : 0u);
+            for (int i = 0, n = gwin_count(); i < n; i++) ds = ds * 31 + (unsigned)gwin_app_at(i) * 3 + (gwin_is_front(i) ? 1u : 0u);
+            if (ds != dsig) { dsig = ds; gwin_damage_rect(0, BAR_H, DOCK_W, GFX_HT - BAR_H); }
+            if (ts != tsig) { tsig = ts; gwin_damage_rect(0, 0, GFX_W, BAR_H); }
         }
         flush_paint(force || action != -1);
     }

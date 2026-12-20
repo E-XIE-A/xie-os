@@ -62,7 +62,7 @@ void u_win_close(int app);
 void u_win_min(int app);
 void u_win_open(int app);                   // open or focus that app's window (not for opening a file: see gwin_open)
 bool u_set_aname(const char* n);
-void u_set_tz(int minutes_east, int dst); void u_set_volume(int v); void u_set_mouse(int v); void u_set_wallpaper(int p);
+void u_set_look(int dark); void u_set_tz(int minutes_east, int dst); void u_set_volume(int v); void u_set_mouse(int v); void u_set_wallpaper(int p);
 bool u_set_time(int y, int mo, int d, int h, int mi);
 void u_beep(int hz, int cs);
 void gwin_damage_rect(int x, int y, int w, int h);

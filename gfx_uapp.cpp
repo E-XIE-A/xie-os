@@ -283,7 +283,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
             scopy_n(u->os_name, os_name, 16); scopy_n(u->wp_path, g_cfg.wp_path, 128); scopy_n(u->aname, g_cfg.assist_name, 16);
             u->sec_login_gate = g_security.login_gate; u->sec_sandbox = g_security.sandbox; { int alive = 0; for (int i = 0; i < UA_SLOTS; i++) if (g_alive[i]) alive++; u->sec_sandboxed = alive; }   // programs running isolated right now: the live app boxes
            
-            u->tz_min = g_cfg.tz_min; u->tz_dst = g_cfg.tz_dst; u->sec_encryption = g_security.encryption; u->sec_network = net_up() ? 2 : (net_present() ? 1 : 0); u->sec_firewall = net_present() ? 1 : 0;   /* live values: the firewall is part of the network stack */ scopy_n(u->sec_note, g_security.note, 48);
+            u->dark = gfx_dark ? 1 : 0; u->tz_min = g_cfg.tz_min; u->tz_dst = g_cfg.tz_dst; u->sec_encryption = g_security.encryption; u->sec_network = net_up() ? 2 : (net_present() ? 1 : 0); u->sec_firewall = net_present() ? 1 : 0;   /* live values: the firewall is part of the network stack */ scopy_n(u->sec_note, g_security.note, 48);
             regs[7] = 0;
         } else if (op == UASY_WIN_COUNT) regs[7] = (unsigned int)gwin_count();
         else if (op == UASY_WIN_AT) {
@@ -302,6 +302,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
             if (ok && n >= 1 && n <= 15) { scopy_n(g_cfg.assist_name, nm, 16); cfg_save(); regs[7] = 0; }
         } else if (op == UASY_SET_VOL) { if ((int)a1 >= 0 && (int)a1 <= 15) { audio_set_volume((int)a1); g_cfg.volume = (int)a1; cfg_save(); regs[7] = 0; } }
         else if (op == UASY_SET_TZ) { if ((int)a1 >= -720 && (int)a1 <= 840) { g_cfg.tz_min = (int)a1; g_cfg.tz_dst = a2 ? 1 : 0; shell_set_timezone(g_cfg.tz_min, g_cfg.tz_dst); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
+        else if (op == UASY_SET_LOOK) { gfx_dark = a1 != 0; g_cfg.dark = gfx_dark ? 1 : 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all(); regs[7] = 0; }
         else if (op == UASY_SET_MOUSE) { if ((int)a1 >= 0 && (int)a1 <= 2) { g_cfg.mouse = (int)a1; pointer_speed = (int)a1; apply_pointer_speed(); cfg_save(); regs[7] = 0; } }
         else if (op == UASY_SET_WALL) { if ((int)a1 >= 0 && (int)a1 <= 5) { g_cfg.wp_preset = (int)a1; gfx_wallpaper_set_preset((int)a1); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
         else if (op == UASY_SET_TIME) {

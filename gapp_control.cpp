@@ -8,12 +8,13 @@ void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);
 
 #ifdef UAPP_BUILD
 // in the box: the settings live in the kernel; we keep a copy (refreshed from a checked snapshot) and ask the kernel to change them (UAS_SYS)
-struct { int wp_preset, volume, mouse; char wp_path[128]; int tz_min, tz_dst; } g_cfg;
-static void cfg_sync() { const UaSys* u = u_sys(); g_cfg.tz_min = u->tz_min; g_cfg.tz_dst = u->tz_dst; g_cfg.wp_preset = u->wp_preset; g_cfg.volume = u->volume; g_cfg.mouse = u->mouse; for (int i = 0; i < 128; i++) g_cfg.wp_path[i] = u->wp_path[i]; }
+struct { int wp_preset, volume, mouse; char wp_path[128]; int tz_min, tz_dst, dark; } g_cfg;
+static void cfg_sync() { const UaSys* u = u_sys(); g_cfg.dark = u->dark; g_cfg.tz_min = u->tz_min; g_cfg.tz_dst = u->tz_dst; g_cfg.wp_preset = u->wp_preset; g_cfg.volume = u->volume; g_cfg.mouse = u->mouse; for (int i = 0; i < 128; i++) g_cfg.wp_path[i] = u->wp_path[i]; }
 static void shell_set_datetime(int y, int mo, int d, int h24, int mi) { u_set_time(y, mo, d, h24, mi); }
 static void set_volume(int v) { u_set_volume(v); cfg_sync(); }
 static void set_mouse(int v) { u_set_mouse(v); cfg_sync(); }
 static void set_wall(int p) { u_set_wallpaper(p); cfg_sync(); }
+static void set_look(int d) { u_set_look(d); cfg_sync(); }
 static void set_tz(int m, int d) { u_set_tz(m, d); cfg_sync(); }
 static void do_beep() { u_beep(880, 12); }
 #define now_ticks() (u_sys()->ticks)
@@ -31,6 +32,7 @@ static void cfg_sync() {}
 static void set_volume(int v) { g_cfg.volume = v; audio_set_volume(v); cfg_save(); }
 static void set_mouse(int v) { g_cfg.mouse = v; pointer_speed = v; apply_pointer_speed(); cfg_save(); }
 static void set_wall(int p) { g_cfg.wp_preset = p; gfx_wallpaper_set_preset(p); cfg_save(); gwin_damage_all(); }
+static void set_look(int d) { g_cfg.dark = d; gfx_dark = d != 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all(); }
 static void set_tz(int m, int d) { g_cfg.tz_min = m; g_cfg.tz_dst = d; shell_set_timezone(m, d); cfg_save(); }
 static void do_beep() { beep(880, 12); }
 #define now_ticks() ticks
@@ -103,6 +105,9 @@ static void ct_draw(GWin* w, int cx, int cy) {
         gfx_text(px + 24, cy + 340, "Want your own picture? Open it in Pictures and", 0x405060, -1);
         gfx_text(px + 24, cy + 358, "press the Wallpaper button.", 0x405060, -1);
         if (g_cfg.wp_preset == 6) gfx_text(px + 24, cy + 384, g_cfg.wp_path, 0x1F5FA0, -1);
+        gfx_text(px + 24, cy + 410, "Look:", 0x2A3A4C, -1);
+        button(px + 80, cy + 402, 110, 28, "Dark Pro", g_cfg.dark != 0);
+        button(px + 200, cy + 402, 110, 28, "Aero", g_cfg.dark == 0);
     } else if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int y = cy + 64 + i * 44;
@@ -176,6 +181,7 @@ static bool ct_click(GWin* w, int x, int y) {
         for (int i = 0; i < 6; i++) if (x >= th_x(i) && x < th_x(i) + TH_W && y >= th_y(i) && y < th_y(i) + TH_H) {
             set_wall(i);
         }
+        if (y >= 402 && y < 430) { if (x >= px + 80 && x < px + 190) set_look(1); else if (x >= px + 200 && x < px + 310) set_look(0); }
     } else if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int by = 64 + i * 44;

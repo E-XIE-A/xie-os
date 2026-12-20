@@ -146,6 +146,7 @@ enum { UASY_GET = 0,        // a1 = destination (a UaSys inside the box): a snap
        UASY_BEEP = 9,
        UASY_WIN_MIN = 10,   // a1 = GA_xxx: bring that app's window forward, or minimise it if it is already in front (done later by the kernel)
        UASY_SET_TZ = 12,    // a1 = minutes east of UTC (-720..840), a2 = 1 for US summer time -> 0 / -1
+       UASY_SET_LOOK = 13,  // a1 = 1 Dark Pro, 0 Aero
        UASY_SET_ANAME = 11 }; // mailbox.text = the name the user gives the assistant (1..15 printable characters) -> 0 / -1     // a1 = Hz (100..4000), a2 = hundredths of a second (1..50)
 struct UaSys {
     unsigned int ticks, heap_used, heap_total, fat_free_kb, fat_total_kb;
@@ -153,6 +154,7 @@ struct UaSys {
     char label[16], os_name[16], wp_path[128];
     char aname[16];                                                           // what the user calls the assistant
     int sec_login_gate, sec_sandbox, sec_sandboxed, sec_encryption, sec_network, sec_firewall; char sec_note[48];   // what "security status" reports
+    int dark;                                                                 // 1 = Dark Pro look
     int tz_min, tz_dst;                                                       // time zone (minutes east of UTC) and summer time on/off
 };
 struct UaSysWin { int app, front; char title[32]; unsigned int pal[256]; unsigned char px[256]; };   // px / pal: the 16 x 16 window icon

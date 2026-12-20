@@ -190,13 +190,13 @@ static int wrap_lines(const char* t, int start[], int len[], int maxl) {
 
 static void as_draw(GWin* w, int cx, int cy) {
     (void)w;
-    gfx_fill(cx, cy, PW, PH, 0x0E1621);
-    gfx_blend_gv(cx, cy, PW, HEAD_H, 0x2B4F7A, 0x14263C, 255, 255, 0, 0);          // header
+    gfx_fill(cx, cy, PW, PH, 0x0C0F13);
+    gfx_fill(cx, cy, PW, HEAD_H, 0x111519); gfx_fill(cx, cy + HEAD_H - 1, PW, 1, 0x1C2127);          // header
     int pulse = orb_phase < 16 ? orb_phase : 31 - orb_phase;                       // 0..15..0
-    for (int r = 20; r >= 10; r -= 2) gfx_blend(cx + 30 - r, cy + 27 - r, 2 * r, 2 * r, 0x59C8FF, 6 + pulse / 2);
-    gfx_fill(cx + 21, cy + 18, 18, 18, 0xA8E8FF); gfx_fill(cx + 24, cy + 21, 12, 12, 0xFFFFFF);
-    gfx_text_bold(cx + 58, cy + 10, assist_name(), 0xFFFFFF, -1);
-    gfx_text(cx + 58, cy + 30, think ? "typing..." : "online - offline brain, nothing leaves this PC", 0x9FC4E8, -1);
+    gfx_fill(cx + 22, cy + 22, 10, 10, 0x2A323A + pulse * 0x040404);               // quiet status dot that breathes a little
+    gfx_fill(cx + 24, cy + 24, 6, 6, 0xC8CDD4);
+    gfx_text_bold(cx + 48, cy + 10, assist_name(), 0xE6E9ED, -1);
+    gfx_text(cx + 48, cy + 30, think ? "typing..." : "offline - security tutor, nothing leaves this PC", 0x6B7480, -1);
     // chat area: draw from the bottom up so the newest message is visible
     gfx_clip(cx, cy + CHAT_Y, PW, CHAT_H);
     int y = cy + CHAT_Y + CHAT_H - 6 + chat_scroll * LINE_H;
@@ -207,21 +207,21 @@ static void as_draw(GWin* w, int cx, int cy) {
         if (y + bh < cy + CHAT_Y) break;
         int bw = 0; for (int i = 0; i < n; i++) if (ln[i] > bw) bw = ln[i]; bw = bw * 8 + 24;
         int bx = msgs[m].mine ? cx + PW - bw - 14 : cx + 14;
-        gfx_blend_gv(bx, y, bw, bh, msgs[m].mine ? 0x3E86D6 : 0x2A3A4E, msgs[m].mine ? 0x2760A8 : 0x1E2B3B, 255, 255, 8, 8);
-        gfx_blend(bx + 3, y + 1, bw - 6, bh / 2 - 1, 0xFFFFFF, 14);
-        for (int i = 0; i < n; i++) { char tmp[WRAP + 2]; int k = 0; for (; k < ln[i] && k < WRAP; k++) tmp[k] = msgs[m].text[st[i] + k]; tmp[k] = 0; gfx_text(bx + 12, y + 6 + i * LINE_H, tmp, 0xF2F7FC, -1); }
+        if (msgs[m].mine) gfx_blend_gv(bx, y, bw, bh, 0xE6E9ED, 0xE6E9ED, 255, 255, 8, 8);
+        else { gfx_blend_gv(bx, y, bw, bh, 0x2A323A, 0x2A323A, 255, 255, 8, 8); gfx_blend_gv(bx + 1, y + 1, bw - 2, bh - 2, 0x161B21, 0x161B21, 255, 255, 7, 7); }
+        for (int i = 0; i < n; i++) { char tmp[WRAP + 2]; int k = 0; for (; k < ln[i] && k < WRAP; k++) tmp[k] = msgs[m].text[st[i] + k]; tmp[k] = 0; gfx_text(bx + 12, y + 6 + i * LINE_H, tmp, msgs[m].mine ? 0x0B0D10 : 0xC8CDD4, -1); }
     }
     gfx_noclip();
     // quick-action chips
     static const char* chips[4] = { "time", "status", "open files", "help" };
     int x = cx + 14;
-    for (int i = 0; i < 4; i++) { int cw = a_slen(chips[i]) * 8 + 20; gfx_blend_gv(x, cy + CHIP_Y, cw, 24, 0x3A6EA8, 0x24456E, 255, 255, 10, 10); gfx_text(x + 10, cy + CHIP_Y + 4, chips[i], 0xDDEBFA, -1); x += cw + 8; }
+    for (int i = 0; i < 4; i++) { int cw = a_slen(chips[i]) * 8 + 20; gfx_blend_gv(x, cy + CHIP_Y, cw, 24, 0x2A323A, 0x2A323A, 255, 255, 10, 10); gfx_blend_gv(x + 1, cy + CHIP_Y + 1, cw - 2, 22, 0x14181D, 0x14181D, 255, 255, 9, 9); gfx_text(x + 10, cy + CHIP_Y + 4, chips[i], 0x8A939E, -1); x += cw + 8; }
     // input box
-    gfx_blend_gv(cx + 10, cy + IN_Y, PW - 20, 30, 0x1B2736, 0x121C28, 255, 255, 6, 6); gfx_rect(cx + 10, cy + IN_Y, PW - 20, 30, 0x3F5C80);
+    gfx_blend_gv(cx + 10, cy + IN_Y, PW - 20, 30, 0x2A323A, 0x2A323A, 255, 255, 6, 6); gfx_blend_gv(cx + 11, cy + IN_Y + 1, PW - 22, 28, 0x0B0D10, 0x0B0D10, 255, 255, 5, 5);
     int vis = (PW - 44) / 8, off = in_cur > vis - 1 ? in_cur - (vis - 1) : 0; char tmp[80]; int k = 0;
     for (; k < vis && off + k < in_len; k++) tmp[k] = input[off + k]; tmp[k] = 0;
-    gfx_text(cx + 20, cy + IN_Y + 7, tmp, 0xFFFFFF, -1);
-    if ((orb_phase & 8) == 0) gfx_fill(cx + 20 + (in_cur - off) * 8, cy + IN_Y + 6, 2, 18, 0x7FD0FF);
+    gfx_text(cx + 20, cy + IN_Y + 7, tmp, 0xE6E9ED, -1);
+    if ((orb_phase & 8) == 0) gfx_fill(cx + 20 + (in_cur - off) * 8, cy + IN_Y + 6, 2, 18, 0xC8CDD4);
 }
 
 static bool as_click(GWin* w, int x, int y) {
