@@ -188,7 +188,7 @@ static bool undo_swap(Undo* e) {
         return true;
     }
     if (e->dn != nl || !aux_ensure(e->dw, e->dh)) return false;
-    for (int i = 0; i < nl; i++) { unsigned int* t = L[i].px; L[i].px = (unsigned int*)e->buf[i]; e->buf[i] = (unsigned int)t; }
+    for (int i = 0; i < nl; i++) { unsigned int* t = L[i].px; L[i].px = (unsigned int*)e->buf[i]; e->buf[i] = (__UINTPTR_TYPE__)t; }
     int t1 = cw, t2 = ch; cw = e->dw; ch = e->dh; e->dw = t1; e->dh = t2;
     doc_changed();
     return true;
@@ -680,7 +680,7 @@ static void docswap_commit(unsigned int** np, int nw, int nh) {
         for (int i = 0; i < nl; i++) { kfree(L[i].px); L[i].px = np[i]; }
         undo_clear_all();
     } else {
-        for (int i = 0; i < nl; i++) { e.buf[i] = (unsigned int)L[i].px; L[i].px = np[i]; }
+        for (int i = 0; i < nl; i++) { e.buf[i] = (__UINTPTR_TYPE__)L[i].px; L[i].px = np[i]; }
         undo_push(&e);
     }
     cw = nw; ch = nh; modified = true;

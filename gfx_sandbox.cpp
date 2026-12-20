@@ -102,7 +102,7 @@ extern "C" void sbx_syscall(unsigned int* regs) {
         g_sbx_active = false;
         leave_user((int)arg);
     } else if (num == 10) {                         // download a picture or style sheet
-        if (arg != (unsigned int)&MAIL->fetch) sbx_crash("bad download request", regs[8], arg);
+        if (arg != (__UINTPTR_TYPE__)&MAIL->fetch) sbx_crash("bad download request", regs[8], arg);
         do_fetch();
         regs[7] = 0;
     } else if (num == 11) {                         // has this address been visited?
@@ -222,7 +222,7 @@ void html_draw(const HtmlPage* p, int x, int y, int w, int h, int scroll) {
     if (w <= 0 || h <= 0) return;
     bool ok = false;
     if (g_alive && g_have_page) {
-        int dw = w > 1024 ? 1024 : w, dh = h > 768 ? 768 : h;
+        int dw = w > SB_MAX_W ? SB_MAX_W : w, dh = h > SB_MAX_H ? SB_MAX_H : h;
         MAIL->a0 = dw; MAIL->a1 = dh; MAIL->a2 = scroll;
         g_sbx_cpu_limit = 500;
         if (sbx_call(SBX_DRAW) == 1) { gfx_blit_scaled(x, y, dw, dh, (const unsigned int*)SB_OUT, dw, dh, dw); ok = true; }

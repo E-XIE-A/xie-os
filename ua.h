@@ -35,6 +35,7 @@ enum {
     UA_TICK = 7,      // once a second
     UA_OPEN = 8,      // open the file named in mailbox.path
     UA_CLOSE = 9,
+    UA_RESIZE = 11,   // the window was maximised or resized: a0 = new client width, a1 = new client height (draw again afterwards)
     UA_FETCH = 10     // the secure-connection box only: fetch one https page (request and result: struct UaFetch at UA_REQ)
 };
 
@@ -82,6 +83,8 @@ enum {
     UAS_AUDIO = 41,        // a0 = UAA_xxx (play, pause, seek, volume ...), a1 = argument -> result. The sound card driver stays in the kernel; it stops when the app that started the sound is stopped.
     UAS_NET_SEND = 44,     // the secure-connection box only: a0 = data (inside the box), a1 = length (1..16400) -> bytes taken (0 = try again), -1 = connection closed. Only on the ONE connection the kernel opened for it.
     UAS_NET_RECV = 45,     // a0 = buffer (inside the box), a1 = size (1..16400) -> bytes (0 = nothing yet), -1 = closed
+    UAS_CLIP_SET = 47,     // a0 = text (inside the box), a1 = length (0..4096): put it on the shared clipboard -> 0
+    UAS_CLIP_GET = 48,     // a0 = buffer (inside the box), a1 = room (0..4096): copy the clipboard text there -> bytes copied
     UAS_RANDOM = 46,       // a0 = buffer (inside the box), a1 = bytes (1..256): random bytes from the kernel's generator
     UAS_SYS = 43,          // a0 = UASY_xxx (what the Settings / Task Manager / System Properties apps need to read or set), a1..a3 = arguments -> result (see below)
     UAS_WRITE_PATCH = 42,  // after UAS_WRITE_END: a0 = 512 bytes (inside the box) that replace the first 512 bytes of that file (headers known only at the end) -> 0 / -1
@@ -142,6 +145,7 @@ enum { UASY_GET = 0,        // a1 = destination (a UaSys inside the box): a snap
        UASY_SET_TIME = 8,   // a1 = 5 ints inside the box: year 2000..2099, month, day, hour, minute -> 0 / -1
        UASY_BEEP = 9,
        UASY_WIN_MIN = 10,   // a1 = GA_xxx: bring that app's window forward, or minimise it if it is already in front (done later by the kernel)
+       UASY_SET_TZ = 12,    // a1 = minutes east of UTC (-720..840), a2 = 1 for US summer time -> 0 / -1
        UASY_SET_ANAME = 11 }; // mailbox.text = the name the user gives the assistant (1..15 printable characters) -> 0 / -1     // a1 = Hz (100..4000), a2 = hundredths of a second (1..50)
 struct UaSys {
     unsigned int ticks, heap_used, heap_total, fat_free_kb, fat_total_kb;
@@ -149,6 +153,7 @@ struct UaSys {
     char label[16], os_name[16], wp_path[128];
     char aname[16];                                                           // what the user calls the assistant
     int sec_login_gate, sec_sandbox, sec_sandboxed, sec_encryption, sec_network, sec_firewall; char sec_note[48];   // what "security status" reports
+    int tz_min, tz_dst;                                                       // time zone (minutes east of UTC) and summer time on/off
 };
 struct UaSysWin { int app, front; char title[32]; unsigned int pal[256]; unsigned char px[256]; };   // px / pal: the 16 x 16 window icon
 

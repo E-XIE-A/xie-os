@@ -17,8 +17,7 @@ extern bool shift_held;      // kernel.cpp: Shift is down
 extern bool ctrl_held;       // kernel.cpp: Ctrl is down (added for this app)
 
 // ---------- layout (pixels, relative to the client area) ----------
-#define CW 900
-#define CH 560
+static int CW = 900, CH = 560;             // client size: changes when the window is maximised or resized
 #define TOOL_H 32
 #define TAB_Y 32
 #define TAB_H 26
@@ -440,7 +439,9 @@ static char fbuf[64], rbuf[64]; static int flen = 0, rlen = 0;
 static bool fcase = false;
 static int fc_total = 0, fc_idx = 0, fc_ver = -1, fc_cur = -1, fc_key = 0; static Buf* fc_buf = 0;
 static bool side_open = false;
-static char* clip = 0; static int cliplen = 0;
+void u_clip_set(const char* text, int len);              // uapp_rt.cpp: the clipboard shared with every app
+int  u_clip_get(char* dst, int room);
+static char cbuf[4097];                                  // our copy of the clipboard text while we use it
 static char req[128];                      // file the Files app asked us to open
 static int drag = 0, drag_off = 0;         // 0 none, 1 text selecting, 2 editor scrollbar, 3 tree scrollbar
 
@@ -638,10 +639,10 @@ static void copy_sel(Buf* b, bool cut) {
     if (!sel_range(b, &s, &e)) { int l = line_of(b, b->cur); s = b->ls[l]; e = s + line_len(b, l); if (e < b->len) e++; }
     if (e <= s) return;
     char* c = (char*)kmalloc((unsigned)(e - s) + 1); if (!c) { say("Out of memory"); return; }
-    memcpy(c, b->t + s, (unsigned)(e - s)); if (clip) kfree(clip); clip = c; cliplen = e - s;
+    memcpy(c, b->t + s, (unsigned)(e - s)); { int cl = e - s; if (cl > 4096) cl = 4096; u_clip_set(c, cl); } kfree(c);
     if (cut) { g_group++; edit_delete(b, s, e - s, false); b->cur = s; b->anc = -1; b->merge_ok = false; scroll_to_cursor(b); set_want(b); say("Cut"); } else say("Copied");
 }
-static void paste(Buf* b) { if (!clip || !cliplen) { say("Clipboard is empty"); return; } insert_text(b, clip, cliplen); }
+static void paste(Buf* b) { int n = u_clip_get(cbuf, 4096); if (n <= 0) { say("Clipboard is empty"); return; } insert_text(b, cbuf, n); }
 static void select_all(Buf* b) { b->anc = 0; b->cur = b->len; b->merge_ok = false; scroll_to_cursor(b); }
 static void goto_line(Buf* b, int l) { index_lines(b); if (l < 1) l = 1; if (l > b->nl) l = b->nl; b->cur = b->ls[l - 1]; b->anc = -1; b->merge_ok = false; b->top = l - 1 - rows() / 2; if (b->top < 0) b->top = 0; set_want(b); scroll_to_cursor(b); }
 
@@ -942,7 +943,7 @@ static void textbox(int x, int y, int w, const char* s, int n, bool foc) {
 #define F_RBOX_W 150
 #define F_REPL_X 556
 #define F_ALL_X 626
-#define F_X_X 868
+#define F_X_X (CW - 32)
 static void draw_find(int cx, int cy) {
     int y = cy + TAB_Y + TAB_H;
     gfx_fill(cx, y, CW, FIND_H, C_PANEL); gfx_hline(cx, y + FIND_H - 1, CW, 0x3C3C3C);
@@ -1279,7 +1280,7 @@ static bool ctrl_key(Buf* b, int key) {
     case 'c': if (focus == 0) copy_sel(b, false); break;
     case 'v':
         if (focus == 0) paste(b);
-        else if (clip) { char* d = focus == 1 ? fbuf : rbuf; int* n = focus == 1 ? &flen : &rlen; for (int i = 0; i < cliplen && clip[i] != '\n' && *n < 62; i++) d[(*n)++] = clip[i]; d[*n] = 0; }
+        else { int cn = u_clip_get(cbuf, 4096); char* d = focus == 1 ? fbuf : rbuf; int* n = focus == 1 ? &flen : &rlen; for (int i = 0; i < cn && cbuf[i] != '\n' && *n < 62; i++) d[(*n)++] = cbuf[i]; d[*n] = 0; }
         break;
     case 'a': if (focus == 0) select_all(b); break;
     case 'd': if (focus == 0) duplicate(b); break;
@@ -1359,4 +1360,5 @@ static void code_init(GWin* w) {
     if (!fat_ok()) say("No data drive: files cannot be saved");
     if (req[0]) { char p[128]; scpy(p, req, 128); req[0] = 0; open_path(p); }
 }
-const GApp gapp_code = { "Code", icon16_notes, CW, CH, code_init, code_draw, code_click, code_move, code_release, code_key, code_tick, 0 };
+static void code_resize(GWin*, int cw, int ch) { CW = cw; CH = ch; Buf* b = cb(); if (b) scroll_to_cursor(b); }    // the window changed size
+const GApp gapp_code = { "Code", icon16_notes, 900, 560, code_init, code_draw, code_click, code_move, code_release, code_key, code_tick, 0, code_resize };

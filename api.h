@@ -12,7 +12,7 @@ struct API {
         return result;
     }
     static void exit(int code)                  { sys(0, code); }
-    static void print(const char* text)         { sys(1, (int)text); }
+    static void print(const char* text)         { sys(1, (__INTPTR_TYPE__)text); }
     static void put_char(char c)                { sys(2, c); }
     static char read_key()                      { return (char)sys(3, 0); }
     static void print_number(unsigned int n)    { sys(4, (int)n); }

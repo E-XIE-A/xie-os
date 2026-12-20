@@ -8,18 +8,20 @@ void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);
 
 #ifdef UAPP_BUILD
 // in the box: the settings live in the kernel; we keep a copy (refreshed from a checked snapshot) and ask the kernel to change them (UAS_SYS)
-struct { int wp_preset, volume, mouse; char wp_path[128]; } g_cfg;
-static void cfg_sync() { const UaSys* u = u_sys(); g_cfg.wp_preset = u->wp_preset; g_cfg.volume = u->volume; g_cfg.mouse = u->mouse; for (int i = 0; i < 128; i++) g_cfg.wp_path[i] = u->wp_path[i]; }
+struct { int wp_preset, volume, mouse; char wp_path[128]; int tz_min, tz_dst; } g_cfg;
+static void cfg_sync() { const UaSys* u = u_sys(); g_cfg.tz_min = u->tz_min; g_cfg.tz_dst = u->tz_dst; g_cfg.wp_preset = u->wp_preset; g_cfg.volume = u->volume; g_cfg.mouse = u->mouse; for (int i = 0; i < 128; i++) g_cfg.wp_path[i] = u->wp_path[i]; }
 static void shell_set_datetime(int y, int mo, int d, int h24, int mi) { u_set_time(y, mo, d, h24, mi); }
 static void set_volume(int v) { u_set_volume(v); cfg_sync(); }
 static void set_mouse(int v) { u_set_mouse(v); cfg_sync(); }
 static void set_wall(int p) { u_set_wallpaper(p); cfg_sync(); }
+static void set_tz(int m, int d) { u_set_tz(m, d); cfg_sync(); }
 static void do_beep() { u_beep(880, 12); }
 #define now_ticks() (u_sys()->ticks)
 #define sound_card() (u_sys()->sound_card != 0)
 #else
 #include "gfx_cfg.h"
 void shell_set_datetime(int y, int mo, int d, int h24, int mi);
+void shell_set_timezone(int minutes_east, int dst);
 extern int pointer_speed;
 void apply_pointer_speed();
 extern volatile unsigned int ticks;
@@ -29,6 +31,7 @@ static void cfg_sync() {}
 static void set_volume(int v) { g_cfg.volume = v; audio_set_volume(v); cfg_save(); }
 static void set_mouse(int v) { g_cfg.mouse = v; pointer_speed = v; apply_pointer_speed(); cfg_save(); }
 static void set_wall(int p) { g_cfg.wp_preset = p; gfx_wallpaper_set_preset(p); cfg_save(); gwin_damage_all(); }
+static void set_tz(int m, int d) { g_cfg.tz_min = m; g_cfg.tz_dst = d; shell_set_timezone(m, d); cfg_save(); }
 static void do_beep() { beep(880, 12); }
 #define now_ticks() ticks
 #define sound_card() audio_card_found()
@@ -37,8 +40,16 @@ static void do_beep() { beep(880, 12); }
 #define CW 640
 #define CH 440
 #define SIDE 150
-enum { T_PERSON, T_TIME, T_SOUND, T_ABOUT, T_COUNT };
-static const char* const tab_name[T_COUNT] = { "Personalize", "Date and Time", "Sound and Mouse", "About XIE" };
+enum { T_PERSON, T_TIME, T_ZONE, T_SOUND, T_ABOUT, T_COUNT };
+static const char* const tab_name[T_COUNT] = { "Personalize", "Date and Time", "Time Zone", "Sound and Mouse", "About XIE" };
+struct Zone { int min; const char* name; };
+static const Zone zones[] = {
+    { -720, "UTC-12  Baker Island" }, { -660, "UTC-11  Samoa" }, { -600, "UTC-10  Hawaii" }, { -540, "UTC-9  Alaska" }, { -480, "UTC-8  Pacific" },
+    { -420, "UTC-7  Mountain" }, { -360, "UTC-6  Central" }, { -300, "UTC-5  Eastern" }, { -240, "UTC-4  Atlantic" }, { -180, "UTC-3  Brasilia" },
+    { 0, "UTC+0  London / UTC" }, { 60, "UTC+1  Central Europe" }, { 120, "UTC+2  Eastern Europe" }, { 180, "UTC+3  Moscow" }, { 330, "UTC+5:30  India" },
+    { 480, "UTC+8  China / Perth" }, { 540, "UTC+9  Japan / Korea" }, { 600, "UTC+10  Sydney" }, { 720, "UTC+12  New Zealand" } };
+#define NZONES ((int)(sizeof(zones) / sizeof(zones[0])))
+static int zone_index() { for (int i = 0; i < NZONES; i++) if (zones[i].min == g_cfg.tz_min) return i; return -1; }
 static int tab = T_PERSON;
 static int dt[5];                              // year, month, day, hour (24h), minute being edited
 static char note[64];
@@ -105,6 +116,24 @@ static void ct_draw(GWin* w, int cx, int cy) {
         button(px + 190, cy + 292, 142, 32, "Set the clock", true);
         gfx_text(px + 24, cy + 340, "This changes the computer's built-in clock.", 0x405060, -1);
         if (note[0]) gfx_text(px + 24, cy + 364, note, 0x1F5FA0, -1);
+    } else if (tab == T_ZONE) {
+        load_time();
+        gfx_text(px + 24, cy + 62, "Where are you?", 0x2A3A4C, -1);
+        int zi = zone_index();
+        button(px + 24, cy + 90, 30, 28, "-", false);
+        gfx_fill(px + 60, cy + 90, 250, 28, 0xFFFFFF); gfx_rect(px + 60, cy + 90, 250, 28, 0x8CA2BD);
+        char zb[40]; if (zi >= 0) scpy(zb, zones[zi].name, 40); else { scpy(zb, "Custom zone", 40); }
+        gfx_text(px + 66, cy + 96, zb, 0x101820, -1);
+        button(px + 316, cy + 90, 30, 28, "+", false);
+        gfx_text(px + 24, cy + 148, "Summer time (US rules):", 0x2A3A4C, -1);
+        button(px + 232, cy + 142, 56, 28, g_cfg.tz_dst ? "On" : "Off", g_cfg.tz_dst != 0);
+        char tb[32]; int n = 0; int hh = dt[3] % 12 == 0 ? 12 : dt[3] % 12;
+        if (hh >= 10) tb[n++] = (char)('0' + hh / 10); tb[n++] = (char)('0' + hh % 10); tb[n++] = ':'; tb[n++] = (char)('0' + dt[4] / 10); tb[n++] = (char)('0' + dt[4] % 10); tb[n++] = ' '; tb[n++] = dt[3] >= 12 ? 'P' : 'A'; tb[n++] = 'M'; tb[n] = 0;
+        gfx_text(px + 24, cy + 200, "The time here now:", 0x2A3A4C, -1);
+        gfx_text_bold(px + 24, cy + 224, tb, 0x1F3A5F, -1);
+        gfx_text(px + 24, cy + 280, "The computer's own clock stays on UTC. XIE adds", 0x405060, -1);
+        gfx_text(px + 24, cy + 298, "your zone on top, so the time is right everywhere", 0x405060, -1);
+        gfx_text(px + 24, cy + 316, "and web security checks always use true UTC.", 0x405060, -1);
     } else if (tab == T_SOUND) {
         gfx_text(px + 24, cy + 56, "Volume", 0x2A3A4C, -1);
         for (int i = 0; i < 16; i++) {
@@ -156,6 +185,11 @@ static bool ct_click(GWin* w, int x, int y) {
             }
         }
         if (x >= px + 190 && x < px + 332 && y >= 292 && y < 324) { shell_set_datetime(dt[0], dt[1], dt[2], dt[3], dt[4]); say("The clock was set."); gwin_damage_all(); }
+    } else if (tab == T_ZONE) {
+        int zi = zone_index();
+        if (y >= 90 && y < 118 && x >= px + 24 && x < px + 54) { zi = zi <= 0 ? NZONES - 1 : zi - 1; set_tz(zones[zi].min, g_cfg.tz_dst); }
+        if (y >= 90 && y < 118 && x >= px + 316 && x < px + 346) { zi = zi < 0 || zi >= NZONES - 1 ? 0 : zi + 1; set_tz(zones[zi].min, g_cfg.tz_dst); }
+        if (y >= 142 && y < 170 && x >= px + 232 && x < px + 288) set_tz(g_cfg.tz_min, g_cfg.tz_dst ? 0 : 1);
     } else if (tab == T_SOUND) {
         if (y >= 60 && y < 126 && x >= px + 24 && x < px + 24 + 16 * 22) {
             int v = (x - px - 24) / 22; if (v > 15) v = 15;
@@ -175,6 +209,6 @@ static bool ct_key(GWin* w, int key) {
     return false;
 }
 static void ct_init(GWin* w) { (void)w; cfg_sync(); tab = T_PERSON; note[0] = 0; load_time(); }
-static bool ct_tick(GWin* w) { (void)w; return tab == T_ABOUT; }
+static bool ct_tick(GWin* w) { (void)w; return tab == T_ABOUT || tab == T_ZONE; }
 
 const GApp gapp_control = { "Settings", icon16_settings, CW, CH, ct_init, ct_draw, ct_click, 0, 0, ct_key, ct_tick, 0 };

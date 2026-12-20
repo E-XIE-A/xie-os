@@ -160,6 +160,8 @@ const char keymap_shift[58] = {
 };
 
 bool shift_held = false;
+void gwin_cycle();         // gfx_win.cpp
+bool alt_held = false;      // true while an Alt key is down (Alt+Tab switches windows)
 bool ctrl_held = false;     // true while a Ctrl key is down (read by the Code editor for Ctrl+S, Ctrl+F ...)
 bool extended = false;
 
@@ -527,14 +529,14 @@ void init_timer() {
 }
 
 void init_interrupts() {
-    set_idt_entry(0x21, (unsigned int)keyboard_stub);
-    set_idt_entry(0x20, (unsigned int)timer_stub);
-    set_idt_entry(0x2C, (unsigned int)mouse_stub);
-    set_idt_entry(0x27, (unsigned int)spurious7_stub);      // spurious interrupts are harmless: ignore them instead of showing a STOP screen
-    set_idt_entry(0x2F, (unsigned int)spurious15_stub);
+    set_idt_entry(0x21, (__UINTPTR_TYPE__)keyboard_stub);
+    set_idt_entry(0x20, (__UINTPTR_TYPE__)timer_stub);
+    set_idt_entry(0x2C, (__UINTPTR_TYPE__)mouse_stub);
+    set_idt_entry(0x27, (__UINTPTR_TYPE__)spurious7_stub);      // spurious interrupts are harmless: ignore them instead of showing a STOP screen
+    set_idt_entry(0x2F, (__UINTPTR_TYPE__)spurious15_stub);
     init_timer();
     idt_pointer.limit = sizeof(idt) - 1;
-    idt_pointer.base = (unsigned int)idt;
+    idt_pointer.base = (__UINTPTR_TYPE__)idt;
     remap_pic();
     mouse_init();
     while (inb(0x64) & 1) {
@@ -625,6 +627,13 @@ char read_key_raw() {
             ctrl_held = true;
         } else if (scancode == 0x9D) {
             ctrl_held = false;
+        } else if (scancode == 0x38) {
+            alt_held = true;
+        } else if (scancode == 0xB8) {
+            alt_held = false;
+        } else if (scancode == 0x0F && alt_held) {
+            gwin_cycle();                       // Alt+Tab; 7 = "wake up and repaint"
+            return 7;
         } else if (scancode == 0x01) {
             return 27;
         } else if (scancode < 58) {
@@ -705,6 +714,9 @@ char poll_key() {
     }
     if (scancode == 0x1D) { ctrl_held = true; return 0; }
     if (scancode == 0x9D) { ctrl_held = false; return 0; }
+    if (scancode == 0x38) { alt_held = true; return 0; }
+    if (scancode == 0xB8) { alt_held = false; return 0; }
+    if (scancode == 0x0F && alt_held) { gwin_cycle(); return 0; }       // Alt+Tab: bring the next window to the front
     if (scancode == 0x01) {
         return 27;
     }
@@ -783,7 +795,7 @@ void* kmalloc(unsigned int size) {
     while (current != 0) {
         if (current->free && current->size >= size) {
             if (current->size >= size + sizeof(Block) + 8) {
-                Block* rest = (Block*)((unsigned int)current + sizeof(Block) + size);
+                Block* rest = (Block*)((__UINTPTR_TYPE__)current + sizeof(Block) + size);
                 rest->size = current->size - size - sizeof(Block);
                 rest->free = 1;
                 rest->next = current->next;
@@ -792,7 +804,7 @@ void* kmalloc(unsigned int size) {
                 current->next = rest;
             }
             current->free = 0;
-            return (void*)((unsigned int)current + sizeof(Block));
+            return (void*)((__UINTPTR_TYPE__)current + sizeof(Block));
         }
         current = current->next;
     }
@@ -803,7 +815,7 @@ void kfree(void* pointer) {
     if (pointer == 0) {
         return;
     }
-    Block* block = (Block*)((unsigned int)pointer - sizeof(Block));
+    Block* block = (Block*)((__UINTPTR_TYPE__)pointer - sizeof(Block));
     if (block->magic != 0xB10CB10C) {
         return;
     }
@@ -1882,7 +1894,7 @@ static void build_page_tables() {
     // and the kernel's code pages are read-only.
     unsigned int* pdk = (unsigned int*)PAGE_DIR_K;
     unsigned int* ptk = (unsigned int*)PT0_K;
-    unsigned int text_lo = 0x210000u, text_hi = ((unsigned int)etext) & ~0xFFFu;
+    unsigned int text_lo = 0x210000u, text_hi = ((__UINTPTR_TYPE__)etext) & ~0xFFFu;
     for (unsigned int i = 0; i < 1024; i++) {
         unsigned int a = i << 12;
         ptk[i] = a | 0x03;
@@ -1934,7 +1946,7 @@ static void pae_fill_pd0(unsigned int* pd) {
 static void build_pae_tables() {
     unsigned int* base = (unsigned int*)PAE_BASE;
     for (unsigned int i = 0; i < (0x10000u + PAE_SLOT_SZ * UA_SLOTS) / 4; i++) base[i] = 0;
-    unsigned int text_lo = 0x210000u, text_hi = (((unsigned int)etext) + 0xFFFu) & ~0xFFFu;
+    unsigned int text_lo = 0x210000u, text_hi = (((__UINTPTR_TYPE__)etext) + 0xFFFu) & ~0xFFFu;
     // 0-2 MB: page 0 stays unmapped (NULL pointer = fault). Only 0x7000 (the BIOS disk helper) may run code, and it is read-only.
     unsigned int* ta = (unsigned int*)PAE_PT_A;
     for (unsigned int i = 1; i < 512; i++) {
@@ -2037,7 +2049,7 @@ static void stop_screen(const char* why, unsigned int a, unsigned int b, unsigne
     asm volatile ("cli");
     if (gfx_ok) {
         char l[64]; int y = 40;
-        gfx_fill(0, 0, 1024, 768, 0x00AA0000);
+        gfx_fill(0, 0, GFX_W, GFX_HT, 0x00AA0000);
         gfx_text(40, y, "XIE STOP - the system hit a fatal error and must restart", 0xFFFFFF, -1); y += 32;
         gfx_text(40, y, why, 0xFFFF80, -1); y += 32;
         const char* nm[3] = { "EIP / caller : ", "address/error: ", "extra        : " };
@@ -2057,7 +2069,7 @@ static void stop_screen(const char* why, unsigned int a, unsigned int b, unsigne
 extern "C" {
 unsigned int __stack_chk_guard = 0x00000AFF;           // (replaced by a random value in seed_canary() right after start-up)
 void __stack_chk_fail() {
-    stop_screen("Stack overflow detected (stack canary was changed)", (unsigned int)__builtin_return_address(0), 0, 0);
+    stop_screen("Stack overflow detected (stack canary was changed)", (__UINTPTR_TYPE__)__builtin_return_address(0), 0, 0);
     for (;;) { asm volatile ("cli; hlt"); }
 }
 }
@@ -2085,9 +2097,9 @@ void init_security() {
     g_tss.ss0 = 0x10;                                    // the kernel stack segment used when ring 3 is interrupted
     g_tss.esp0 = 0x3F0000;                               // (enter_user sets the real value)
     g_tss.iomap = sizeof(Tss);                           // no I/O permission bitmap: ring 3 may not use ANY port
-    gdt_set(5, (unsigned int)&g_tss, sizeof(Tss) - 1, 0x89, 0x00);
+    gdt_set(5, (__UINTPTR_TYPE__)&g_tss, sizeof(Tss) - 1, 0x89, 0x00);
     g_gdt_ptr.limit = sizeof(g_gdt) - 1;
-    g_gdt_ptr.base = (unsigned int)g_gdt;
+    g_gdt_ptr.base = (__UINTPTR_TYPE__)g_gdt;
     asm volatile (
         "lgdt %0\n"
         "ljmp $0x08, $1f\n"
@@ -2105,7 +2117,7 @@ void init_security() {
     for (int i = 0; i < 32; i++) {
         idt_gate(i, isr_table[i], 0x8E);                 // CPU exceptions: ring 0 only
     }
-    idt_gate(0x80, (unsigned int)syscall_stub, 0xEE);    // 0xEE = like 0x8E but ring 3 is ALLOWED to use this door
+    idt_gate(0x80, (__UINTPTR_TYPE__)syscall_stub, 0xEE);    // 0xEE = like 0x8E but ring 3 is ALLOWED to use this door
 }
 
 static const char* const exception_names[32] = {
@@ -2331,13 +2343,13 @@ int spawn_task(const char* name, void (*function)(), int cell_first, int cell_la
 
     unsigned int* top = stack + 1024;
     top--;
-    *top = (unsigned int)task_exit;
+    *top = (__UINTPTR_TYPE__)task_exit;
     top--;
     *top = 0x202;
     top--;
     *top = 0x08;
     top--;
-    *top = (unsigned int)function;
+    *top = (__UINTPTR_TYPE__)function;
     for (int i = 0; i < 8; i++) {
         top--;
         *top = 0;
@@ -2345,7 +2357,7 @@ int spawn_task(const char* name, void (*function)(), int cell_first, int cell_la
 
     copy_text(tasks[slot].name, name);
     tasks[slot].stack = stack;
-    tasks[slot].esp = (unsigned int)top;
+    tasks[slot].esp = (__UINTPTR_TYPE__)top;
     tasks[slot].cell_first = cell_first;
     tasks[slot].cell_last = cell_last;
     tasks[slot].screen = text_buf;
@@ -2833,7 +2845,7 @@ void run_command(Terminal& term, const char* command) {
                 term.print("Slot ");
                 print_number(term, slot);
                 term.print(": 1024 bytes at address ");
-                print_number(term, (unsigned int)block);
+                print_number(term, (__UINTPTR_TYPE__)block);
                 term.print("\n");
             }
         }

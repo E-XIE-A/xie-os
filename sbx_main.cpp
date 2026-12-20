@@ -45,9 +45,9 @@ struct Blk { unsigned size; unsigned used; };            // size includes this 8
 static void heap_init() { Blk* b = (Blk*)SB_HEAP; b->size = SB_HEAP_END - SB_HEAP; b->used = 0; }
 static void heap_join() {
     Blk* b = (Blk*)SB_HEAP;
-    while ((unsigned)b < SB_HEAP_END && b->size) {
+    while ((__UINTPTR_TYPE__)b < SB_HEAP_END && b->size) {
         Blk* n = (Blk*)((char*)b + b->size);
-        if (!b->used && (unsigned)n < SB_HEAP_END && !n->used && n->size) b->size += n->size;
+        if (!b->used && (__UINTPTR_TYPE__)n < SB_HEAP_END && !n->used && n->size) b->size += n->size;
         else b = n;
     }
 }
@@ -56,7 +56,7 @@ void* kmalloc(unsigned int n) {
     unsigned need = n + 8;
     if (need < n || need > SB_HEAP_END - SB_HEAP) return 0;
     for (int pass = 0; pass < 2; pass++) {
-        for (Blk* b = (Blk*)SB_HEAP; (unsigned)b < SB_HEAP_END && b->size; b = (Blk*)((char*)b + b->size)) {
+        for (Blk* b = (Blk*)SB_HEAP; (__UINTPTR_TYPE__)b < SB_HEAP_END && b->size; b = (Blk*)((char*)b + b->size)) {
             if (b->used || b->size < need) continue;
             if (b->size >= need + 16) { Blk* r = (Blk*)((char*)b + need); r->size = b->size - need; r->used = 0; b->size = need; }
             b->used = 1;
@@ -69,7 +69,7 @@ void* kmalloc(unsigned int n) {
 void kfree(void* p) {
     if (!p) return;
     Blk* b = (Blk*)p - 1;
-    if ((unsigned)b < SB_HEAP || (unsigned)b >= SB_HEAP_END) return;
+    if ((__UINTPTR_TYPE__)b < SB_HEAP || (__UINTPTR_TYPE__)b >= SB_HEAP_END) return;
     b->used = 0;
 }
 
@@ -185,13 +185,13 @@ void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s) {
 // a picture (0x00RRGGBB pixels, sw x sh, "sstride" pixels per row) stretched to dw x dh (nearest neighbour), clipped
 void gfx_blit_scaled(int dx, int dy, int dw, int dh, const unsigned int* src, int sw, int sh, int sstride) {
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
-    static int xmap[1024];
+    static int xmap[SB_MAX_W];
     int i0 = 0, i1 = dw, j0 = 0, j1 = dh;
     if (dx + i0 < cx0) i0 = cx0 - dx;
     if (dy + j0 < cy0) j0 = cy0 - dy;
     if (dx + i1 > cx1) i1 = cx1 - dx;
     if (dy + j1 > cy1) j1 = cy1 - dy;
-    if (i1 > 1024 || i1 - i0 > 1024) return;
+    if (i1 > SB_MAX_W || i1 - i0 > SB_MAX_W) return;
     for (int i = i0; i < i1; i++) xmap[i] = (int)(((unsigned)i * (unsigned)sw) / (unsigned)dw);
     for (int j = j0; j < j1; j++) {
         const unsigned int* s = src + (int)((unsigned)j * (unsigned)sh / (unsigned)dh) * sstride;
@@ -220,8 +220,8 @@ int sbx_fetch_ex(const char* url, unsigned char** data, unsigned int* len, char*
     if (!buf) return WEB_E_MEM;
     int i = 0; for (; url[i]; i++) f->url[i] = url[i];
     f->url[i] = 0;
-    f->dest = (unsigned int)buf; f->cap = cap; f->maxlen = maxlen; f->rc = WEB_E_NONET; f->len = 0; f->mime[0] = 0;
-    sys_call(10, (unsigned int)f);
+    f->dest = (__UINTPTR_TYPE__)buf; f->cap = cap; f->maxlen = maxlen; f->rc = WEB_E_NONET; f->len = 0; f->mime[0] = 0;
+    sys_call(10, (__UINTPTR_TYPE__)f);
     if (f->rc != 0) { web_free(buf); return f->rc; }
     int k = 0; for (; k < mimemax - 1 && f->mime[k]; k++) mime[k] = f->mime[k];
     mime[k] = 0;
@@ -282,7 +282,7 @@ extern "C" void sbx_main() {
         m->ret = 1;
         break;
     case SBX_DRAW:
-        if (!g_page || m->a0 <= 0 || m->a1 <= 0 || m->a0 > 1024 || m->a1 > 768) break;
+        if (!g_page || m->a0 <= 0 || m->a1 <= 0 || m->a0 > SB_MAX_W || m->a1 > SB_MAX_H) break;
         B = (unsigned int*)SB_OUT; BW = m->a0; BH = m->a1; cx0 = 0; cy0 = 0; cx1 = BW; cy1 = BH;
         html_draw(g_page, 0, 0, BW, BH, m->a2);
         m->ret = 1;

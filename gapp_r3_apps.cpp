@@ -32,7 +32,7 @@ static void r3_init(R3State& s, const R3Img& im, GWin* w) {
 static void r3_draw(R3State& s, const R3Img& im, GWin* w, int cx, int cy) {
     s.cx = cx; s.cy = cy; s.cw = w->w; s.ch = w->h;
     if (!s.r3) { im.fb->draw(w, cx, cy); return; }
-    int W = im.fb->cw, H = im.fb->ch;
+    int W = w->cw, H = w->ch;                                    // the window's size right now (it can be maximised or resized)
     if (uapp_alive(s.slot) && uapp_draw(s.slot, cx, cy, W, H)) return;
     char t[64]; int n = 0; for (; im.title[n] && n < 40; n++) t[n] = im.title[n]; const char* sfx = " was stopped"; for (int i = 0; sfx[i]; i++) t[n++] = sfx[i]; t[n] = 0;
     gfx_fill(cx, cy, W, H, 0xFFFFFF);
@@ -45,6 +45,7 @@ static void r3_draw(R3State& s, const R3Img& im, GWin* w, int cx, int cy) {
     gfx_text(cx + 12, cy + 120, why[0] ? why : "(unknown)", 0x701010, -1);
     gfx_text(cx + 12, cy + 160, "Click in this window to start it again.", 0x1F5FA0, -1);
 }
+static void r3_resize(R3State& s, GWin* w) { if (s.r3 && uapp_alive(s.slot)) uapp_event(s.slot, UA_RESIZE, w->cw, w->ch, 0, 0); }
 static bool r3_click(R3State& s, const R3Img& im, GWin* w, int x, int y) {
     if (!s.r3) return im.fb->click ? im.fb->click(w, x, y) : false;
     if (!uapp_alive(s.slot)) { s.notified = false; r3_start(s, im); r3_open_pending(s); return true; }
@@ -91,7 +92,8 @@ static void r3_close(R3State& s, const R3Img& im, GWin* w) {
     static bool k_##ID(GWin* w, int k) { return r3_key(st_##ID, im_##ID, w, k); }                                                  \
     static bool t_##ID(GWin* w) { return r3_tick(st_##ID, im_##ID, w); }                                                           \
     static void x_##ID(GWin* w) { r3_close(st_##ID, im_##ID, w); }                                                                 \
-    const GApp gapp_##ID = { TITLE, ICON, W, H, i_##ID, d_##ID, c_##ID, HAS_MOVE ? m_##ID : 0, HAS_MOVE ? r_##ID : 0, k_##ID, HAS_TICK ? t_##ID : 0, x_##ID };
+    static void rz_##ID(GWin* w, int, int) { r3_resize(st_##ID, w); }                                                              \
+    const GApp gapp_##ID = { TITLE, ICON, W, H, i_##ID, d_##ID, c_##ID, HAS_MOVE ? m_##ID : 0, HAS_MOVE ? r_##ID : 0, k_##ID, HAS_TICK ? t_##ID : 0, x_##ID, rz_##ID };
 
 // Notepad: the old in-kernel version (gapp_notepad.cpp) is the fallback and has its own file request function.
 void notepad_k_request_file(const char* p);

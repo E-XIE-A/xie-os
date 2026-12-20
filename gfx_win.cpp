@@ -117,7 +117,7 @@ static int front_app() {
 
 // damage helpers for one window
 static void dmg_win(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x - SHADOW, w->y - SHADOW, w->w + 2 * SHADOW, w->h + 2 * SHADOW + 3); }   // (the shadow sticks out)
-static void dmg_client(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x + BORDER, w->y + CLIENT_DY, apps[a]->cw, apps[a]->ch); }
+static void dmg_client(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x + BORDER, w->y + CLIENT_DY, wins[a].cw, wins[a].ch); }
 static void dmg_title(int a) { GWin* w = &wins[a]; gwin_damage_rect(w->x, w->y, w->w, CLIENT_DY); }
 static void dmg_taskbar() { gwin_damage_rect(0, TASKBAR_Y, GFX_W, GFX_HT - TASKBAR_Y); }
 // After anything that may change which window is in front: the old and new front windows change their title colour,
@@ -287,6 +287,7 @@ void gwin_open(int app) {
     const GApp* a = apps[app];
     w->open = true;
     w->app = app;
+    w->cw = a->cw; w->ch = a->ch; w->maxed = false;
     w->w = a->cw + FRAME_W;
     w->h = a->ch + FRAME_H;
     int n = on_ % 8;
@@ -340,10 +341,34 @@ void gwin_draw_all() {
         if (w->x - SHADOW >= rx + rw || w->x + w->w + SHADOW <= rx || w->y - SHADOW >= ry + rh || w->y + w->h + SHADOW + 3 <= ry) continue;   // not in the dirty rectangle: skip
         draw_frame(w, a == front);
         int cx = w->x + BORDER, cy = w->y + CLIENT_DY;
-        gfx_clip(cx, cy, apps[a]->cw, apps[a]->ch);
-        gfx_fill(cx, cy, apps[a]->cw, apps[a]->ch, C_FACE);      // client background (the glass frame only covers the border)
+        gfx_clip(cx, cy, wins[a].cw, wins[a].ch);
+        gfx_fill(cx, cy, wins[a].cw, wins[a].ch, C_FACE);      // client background (the glass frame only covers the border)
         if (apps[a]->draw) apps[a]->draw(w, cx, cy);
         gfx_noclip();
+    }
+}
+
+// ---- maximise and resize (only for apps that lay themselves out at any size) ----
+static bool resizable(int a) { return a == GA_NOTEPAD || a == GA_CODE || a == GA_EXPLORER || a == GA_BROWSER || a == GA_PICTURES; }
+static bool resizing = false; static int resize_app = -1;
+static void set_size(int a, int cw, int ch) {          // new client size: repaint the old and the new window area, tell the app
+    GWin* w = &wins[a];
+    dmg_win(a);
+    w->cw = cw; w->ch = ch; w->w = cw + FRAME_W; w->h = ch + FRAME_H;
+    if (apps[a]->resize) apps[a]->resize(w, cw, ch);
+    dmg_win(a);
+}
+static void toggle_max(int a) {
+    GWin* w = &wins[a];
+    if (!resizable(a)) return;
+    if (!w->maxed) {
+        w->rx = w->x; w->ry = w->y; w->rw = w->cw; w->rh = w->ch; w->maxed = true;
+        dmg_win(a); w->x = 0; w->y = 0;
+        set_size(a, GFX_W - FRAME_W, TASKBAR_Y - FRAME_H);       // fills the screen above the taskbar
+    } else {
+        w->maxed = false;
+        dmg_win(a); w->x = w->rx; w->y = w->ry;
+        set_size(a, w->rw, w->rh);
     }
 }
 
@@ -360,7 +385,11 @@ bool gwin_click(int mx, int my) {
     btn_min_pos(w, bx, by);
     if (inside(mx, my, bx, by, CAP_MIN_W, CAP_H)) { minimized[a] = true; dmg_win(a); dmg_taskbar(); front_changed(a); return true; }
     btn_max_pos(w, bx, by);
-    if (inside(mx, my, bx, by, CAP_MAX_W, CAP_H)) return true;   // disabled
+    if (inside(mx, my, bx, by, CAP_MAX_W, CAP_H)) { toggle_max(a); return true; }       // does nothing for apps that cannot resize
+    if (resizable(a) && !w->maxed && inside(mx, my, w->x + w->w - 10, w->y + w->h - 10, 10, 10)) {     // bottom-right corner: drag to resize
+        resizing = true; resize_app = a; return true;
+    }
+    if (w->maxed) return true;                                                           // a maximised window cannot be dragged
     if (inside(mx, my, w->x + 3, w->y + 1, w->w - 6, CLIENT_DY - 1)) {
         dragging = true;
         drag_app = a;
@@ -369,7 +398,7 @@ bool gwin_click(int mx, int my) {
         return true;
     }
     int cx = w->x + BORDER, cy = w->y + CLIENT_DY;
-    if (inside(mx, my, cx, cy, apps[a]->cw, apps[a]->ch)) {
+    if (inside(mx, my, cx, cy, wins[a].cw, wins[a].ch)) {
         capture_app = a;
         if (apps[a]->click) apps[a]->click(w, mx - cx, my - cy);
         dmg_client(a);                       // a click may change anything inside the client area
@@ -396,6 +425,17 @@ static void hover_update(int mx, int my) {            // which caption button is
 
 bool gwin_move(int mx, int my, bool left_down) {
     hover_update(mx, my);
+    if (resizing) {
+        if (!left_down) { resizing = false; return false; }
+        GWin* w = &wins[resize_app];
+        int cw = mx - (w->x + BORDER), ch = my - (w->y + CLIENT_DY);
+        int mw = GFX_W - w->x - FRAME_W, mh = TASKBAR_Y - w->y - FRAME_H;
+        if (cw < 360) cw = 360; if (ch < 240) ch = 240;
+        if (cw > mw) cw = mw; if (ch > mh) ch = mh;
+        if (cw == w->cw && ch == w->ch) return false;
+        set_size(resize_app, cw, ch);
+        return true;
+    }
     if (dragging) {
         if (!left_down) { dragging = false; return false; }
         GWin* w = &wins[drag_app];
@@ -416,7 +456,7 @@ bool gwin_move(int mx, int my, bool left_down) {
         a = front_app();
         if (a < 0) return false;
         GWin* f = &wins[a];
-        if (!inside(mx, my, f->x + BORDER, f->y + CLIENT_DY, apps[a]->cw, apps[a]->ch)) return false;
+        if (!inside(mx, my, f->x + BORDER, f->y + CLIENT_DY, wins[a].cw, wins[a].ch)) return false;
     }
     GWin* w = &wins[a];
     if (!apps[a]->move) return false;
@@ -426,6 +466,7 @@ bool gwin_move(int mx, int my, bool left_down) {
 
 bool gwin_release(int mx, int my) {
     bool redraw = false;
+    if (resizing) { resizing = false; redraw = true; }
     if (dragging) { dragging = false; redraw = true; }      // (nothing changed on screen: the window is already where it was dropped)
     if (capture_app >= 0) {
         int a = capture_app;
@@ -487,6 +528,13 @@ void gwin_focus(int i) {
     dmg_win(a);
     dmg_taskbar();
     front_changed(old_front);
+}
+
+void gwin_cycle() {
+    if (on_ < 2) return;
+    int f = front_app(), idx = -1;
+    for (int i = 0; i < on_; i++) if (olist[i] == f) idx = i;
+    gwin_focus((idx + 1) % on_);              // the next one along the taskbar (never the front one itself, so it never minimises)
 }
 
 // Damage every open, visible text-app window (their contents change by themselves; see gfx_task.h).

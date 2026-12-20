@@ -21,10 +21,12 @@
 #define SB_STACK_LO  0x4110000u
 #define SB_STACK_TOP 0x4150000u        // the renderer's stack (256 KB)
 #define SB_OUT       0x4200000u        // pixels the renderer draws (kernel copies them to the screen)
-#define SB_OUT_MAX   0x300000u         // 3 MB = 1024 x 768 pixels
-#define SB_IN        0x4500000u        // the page bytes (written by the kernel)
+#define SB_OUT_MAX   0x500000u         // 5 MB = up to 1440 x 900 pixels
+#define SB_MAX_W     1440
+#define SB_MAX_H     900
+#define SB_IN        0x4700000u        // the page bytes (written by the kernel)
 #define SB_IN_MAX    0x240000u
-#define SB_HEAP      0x4800000u        // the renderer's memory for pages, pictures ...
+#define SB_HEAP      0x4A00000u        // the renderer's memory for pages, pictures ...
 #define SB_HEAP_END  0x5800000u
 
 // ---- commands (mailbox.cmd) ----

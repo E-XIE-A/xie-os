@@ -8,7 +8,7 @@ void crypto_random(void* buf, size_t n) {
     uint8_t* p = (uint8_t*)buf;
     while (n > 0) {
         size_t k = n > 256 ? 256 : n;
-        UA_MAILBOX->a0 = (int)p; UA_MAILBOX->a1 = (int)k;
+        UA_MAILBOX->a0 = (__INTPTR_TYPE__)p; UA_MAILBOX->a1 = (__INTPTR_TYPE__)k;
         int r; asm volatile ("int $0x80" : "=a"(r) : "a"(UAS_RANDOM), "b"(0) : "memory");
         p += k; n -= k;
     }

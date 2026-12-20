@@ -9,8 +9,7 @@ bool media_read(int track, unsigned int offset, unsigned char* dst, unsigned int
 void audio_levels(unsigned char* out);
 struct GWin;
 
-#define NW 700
-#define NH 470
+static int NW = 700, NH = 470;                 // client size: changes when the window is maximised or resized (UA_RESIZE)
 #define TOOL_H 34
 #define STATUS_H 24
 #define TX 8                                   // left edge of the text
@@ -61,18 +60,47 @@ static void scroll_to_cursor() {
 }
 static void changed() { modified = true; index_lines(); scroll_to_cursor(); }
 
+static int anc = -1;                                        // other end of the selection (-1 = nothing selected); the selection is anc..cur
+static char cbuf[4097];                                     // the clipboard text while we use it
+static bool sel_range(int* a, int* b) { if (anc < 0 || anc == cur) return false; *a = anc < cur ? anc : cur; *b = anc < cur ? cur : anc; return true; }
+static void delete_range(int a, int b) {                    // remove buf[a..b) and put the cursor at a
+    int n = b - a;
+    for (int i = a; i + n <= len; i++) buf[i] = buf[i + n];
+    len -= n; cur = a; anc = -1; changed(); want_col = cur - ls[line_of(cur)];
+}
+static bool delete_sel() { int a, b; if (!sel_range(&a, &b)) return false; delete_range(a, b); return true; }
+static void insert_text(const char* t, int n) {             // paste: replaces the selection, then inserts n characters at the cursor
+    delete_sel();
+    if (n > MAXLEN - len) { say("The file is full (64 KB)"); n = MAXLEN - len; }
+    if (n <= 0) return;
+    for (int i = len; i >= cur; i--) buf[i + n] = buf[i];
+    for (int i = 0; i < n; i++) buf[cur + i] = t[i];
+    len += n; cur += n; changed(); want_col = cur - ls[line_of(cur)];
+}
+static void clip_copy(bool cut) {                           // Ctrl+C / Ctrl+X: the selection, or the whole current line when nothing is selected
+    int a, b;
+    if (!sel_range(&a, &b)) { int l = line_of(cur); a = ls[l]; b = a + line_len(l); if (b < len) b++; }
+    if (b <= a) return;
+    int n = b - a; if (n > 4096) n = 4096;
+    for (int i = 0; i < n; i++) cbuf[i] = buf[a + i];
+    u_clip_set(cbuf, n);
+    if (cut) { delete_range(a, a + n); say("Cut"); } else say("Copied");
+}
 static void insert_char(char c) {
+    delete_sel();
     if (len >= MAXLEN) { say("The file is full (64 KB)"); return; }
     for (int i = len; i > cur; i--) buf[i] = buf[i - 1];
     buf[cur++] = c; len++; buf[len] = 0;
     changed(); want_col = cur - ls[line_of(cur)];
 }
 static void delete_back() {
+    if (delete_sel()) return;
     if (cur == 0) return;
     for (int i = cur - 1; i < len; i++) buf[i] = buf[i + 1];
     cur--; len--; changed(); want_col = cur - ls[line_of(cur)];
 }
 static void delete_fwd() {
+    if (delete_sel()) return;
     if (cur >= len) return;
     for (int i = cur; i < len; i++) buf[i] = buf[i + 1];
     len--; changed();
@@ -104,7 +132,7 @@ static bool load_file(const char* p) {
         buf[len++] = c;
     }
     buf[len] = 0;
-    cur = 0; top_line = 0; left_col = 0; want_col = 0; modified = false;
+    cur = 0; anc = -1; top_line = 0; left_col = 0; want_col = 0; modified = false;
     scpy(path, p, 128); index_lines();
     say("Opened");
     return true;
@@ -115,7 +143,7 @@ static bool save_file(const char* p) {
     scpy(path, p, 128); modified = false; say("Saved");
     return true;
 }
-static void new_file() { len = 0; buf[0] = 0; cur = 0; top_line = 0; left_col = 0; want_col = 0; path[0] = 0; modified = false; index_lines(); say(""); }
+static void new_file() { len = 0; buf[0] = 0; cur = 0; anc = -1; top_line = 0; left_col = 0; want_col = 0; path[0] = 0; modified = false; index_lines(); say(""); }
 static void start_prompt(int kind) {
     prompt = kind;
     if (kind == 1) scpy(pbuf, "/Documents/", 100);
@@ -161,6 +189,7 @@ static void np_draw(GWin* w, int cx, int cy) {
         for (int c = left_col; c < n && c < left_col + COLS; c++) {
             unsigned char ch = (unsigned char)buf[s + c];
             if (ch < 32) ch = ' ';
+            { int sa, sb; if (sel_range(&sa, &sb) && s + c >= sa && s + c < sb) gfx_fill(cx + TX + (c - left_col) * 8, cy + TY + r * 16, 8, 16, 0xB8D4F8); }      // selected: light blue behind the letter
             gfx_char(cx + TX + (c - left_col) * 8, cy + TY + r * 16, ch, 0x101820, -1);
         }
     }
@@ -207,7 +236,7 @@ static void finish_prompt(bool ok) {
 }
 static bool np_click(GWin* w, int x, int y) {
     (void)w;
-    msg[0] = 0;
+    msg[0] = 0; anc = -1;
     if (prompt) return true;
     if (y < TOOL_H) {
         for (int i = 0; i < 4; i++) if (x >= bx[i] && x < bx[i] + bw[i] && y >= 5 && y < 29) {
@@ -233,6 +262,16 @@ static bool np_key(GWin* w, int key) {
         if (key == 8) { if (plen > 0) pbuf[--plen] = 0; return true; }
         if (key >= 32 && key < 127 && plen < 96) { pbuf[plen++] = (char)key; pbuf[plen] = 0; }
         return true;
+    }
+    if (ctrl_held && (key == 'c' || key == 'x' || key == 'v' || key == 'a')) {          // Ctrl+C copy, Ctrl+X cut, Ctrl+V paste, Ctrl+A select all
+        if (key == 'a') { anc = 0; cur = len; scroll_to_cursor(); }
+        else if (key == 'c') clip_copy(false);
+        else if (key == 'x') clip_copy(true);
+        else { int n = u_clip_get(cbuf, 4096); if (n > 0) insert_text(cbuf, n); else say("Clipboard is empty"); }
+        return true;
+    }
+    if (key == 3 || key == 4 || key == 1 || key == 2 || key == 14 || key == 15 || key == 17 || key == 18) {       // moving: Shift extends the selection, otherwise it is dropped
+        if (shift_held) { if (anc < 0) anc = cur; } else anc = -1;
     }
     if (key == 13 || key == '\n') insert_char('\n');
     else if (key == 9) { for (int i = 0; i < 4; i++) insert_char(' '); }
@@ -364,6 +403,7 @@ int ua_event(unsigned int cmd) {
 #endif
                          return np_key(0, m->a0) ? 1 : 0;
         case UA_TICK:    return np_tick(0) ? 1 : 0;
+        case UA_RESIZE:  NW = m->a0; NH = m->a1; scroll_to_cursor(); return 1;       // maximised or resized: lay out again at the new size
         case UA_OPEN:    scpy(req, m->path, 128); take_request(); return 1;
         default:         return 0;
     }

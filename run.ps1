@@ -1,4 +1,4 @@
-param([switch]$Full, [switch]$NoSound, [string]$Audio = "")
+param([switch]$Full, [switch]$NoSound, [switch]$NoAccel, [string]$Audio = "")
 
 Set-Location $PSScriptRoot
 
@@ -24,6 +24,12 @@ Write-Host "XIE sound backend: $audioDrv  (use -NoSound to turn sound off, or -A
 $dispHelp = (& qemu-system-x86_64 -display help 2>&1 | Out-String)
 if ($dispHelp -match "(?m)^\s*sdl") { $dispArg = "sdl" } else { $dispArg = "gtk,zoom-to-fit=on" }
 Write-Host "XIE display: $dispArg"
+# Speed: without an accelerator QEMU imitates every instruction of the PC in software, which is slow. If this QEMU can use the Windows Hypervisor Platform
+# (WHPX) the PC code runs on your real CPU instead (many times faster). If WHPX is not turned on in Windows it falls back to the slow way by itself.
+# To turn it on: Windows search "Turn Windows features on or off", tick "Windows Hypervisor Platform", press OK and restart. Use -NoAccel to skip this.
+$accelHelp = (& qemu-system-x86_64 -accel help 2>&1 | Out-String)
+if (-not $NoAccel -and $accelHelp -match "whpx") { $accelArgs = @("-accel", "whpx,kernel-irqchip=off", "-accel", "tcg,tb-size=256"); Write-Host "XIE speed: trying the Windows Hypervisor Platform (fast), software emulation if it is not available" }
+else { $accelArgs = @("-accel", "tcg,tb-size=256"); Write-Host "XIE speed: software emulation (slow). Turn on Windows Hypervisor Platform for a big speed-up, see the comment in run.ps1" }
 $qemuArgs = @(
     "-m", "128",
     "-drive", "format=raw,file=os.img,if=ide,index=0",
@@ -33,6 +39,7 @@ $qemuArgs = @(
     "-device", "sb16,audiodev=snd0",
     "-display", $dispArg
 )
+$qemuArgs += $accelArgs
 
 # the data drive: a FAT32 drive (xie-drive.vhd) with your files, music and videos.
 # Make it with  python tools/pack_media.py  (or  python tools/xiedrive.py create xie-drive.vhd --size 256 ). Windows can open the .vhd too.
@@ -55,8 +62,8 @@ elseif ($Full) {
 }
 else {
     $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $w = [Math]::Min(1440, $area.Width)
-    $h = [Math]::Min(840, $area.Height)
+    $w = [Math]::Min(1456, $area.Width)
+    $h = [Math]::Min(940, $area.Height)
     $x = $area.X + [int](($area.Width - $w) / 2)
     $y = $area.Y + [int](($area.Height - $h) / 2)
     [XieWin]::MoveWindow($p.MainWindowHandle, $x, $y, $w, $h, $true) | Out-Null

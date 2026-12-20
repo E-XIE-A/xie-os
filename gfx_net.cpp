@@ -180,7 +180,7 @@ static inline void reg_w(u32 off, u32 v) { *(volatile u32*)(nic_regs + off) = v;
 static void* alloc16(u32 size) {
     u8* p = (u8*)kmalloc(size + 16);
     if (!p) return 0;
-    return (void*)(((u32)p + 15) & ~15u);
+    return (void*)(((__UINTPTR_TYPE__)p + 15) & ~15u);
 }
 
 // Which cards we accept (Intel vendor 0x8086): the 82540EM that QEMU/VirtualBox emulate and its close relatives.
@@ -238,18 +238,18 @@ static bool nic_init() {
         for (int k = 0; k < RXN; k++) {
             rx_buf[k] = (u8*)alloc16(BUFSZ);
             if (!rx_buf[k]) return false;
-            rxd[k].addr_lo = (u32)rx_buf[k]; rxd[k].addr_hi = 0;
+            rxd[k].addr_lo = (__UINTPTR_TYPE__)rx_buf[k]; rxd[k].addr_hi = 0;
             rxd[k].length = 0; rxd[k].csum = 0; rxd[k].status = 0; rxd[k].errors = 0; rxd[k].special = 0;
         }
         for (int k = 0; k < TXN; k++) {
             tx_buf[k] = (u8*)alloc16(BUFSZ);
             if (!tx_buf[k]) return false;
-            txd[k].addr_lo = (u32)tx_buf[k]; txd[k].addr_hi = 0; txd[k].length = 0;
+            txd[k].addr_lo = (__UINTPTR_TYPE__)tx_buf[k]; txd[k].addr_hi = 0; txd[k].length = 0;
             txd[k].cso = 0; txd[k].cmd = 0; txd[k].status = 1; txd[k].css = 0; txd[k].special = 0;   // status 1 = "done" = free
         }
-        reg_w(E_RDBAL, (u32)rxd); reg_w(E_RDBAH, 0); reg_w(E_RDLEN, RXN * sizeof(RxDesc));
+        reg_w(E_RDBAL, (__UINTPTR_TYPE__)rxd); reg_w(E_RDBAH, 0); reg_w(E_RDLEN, RXN * sizeof(RxDesc));
         reg_w(E_RDH, 0); reg_w(E_RDT, RXN - 1); rx_cur = 0;
-        reg_w(E_TDBAL, (u32)txd); reg_w(E_TDBAH, 0); reg_w(E_TDLEN, TXN * sizeof(TxDesc));
+        reg_w(E_TDBAL, (__UINTPTR_TYPE__)txd); reg_w(E_TDBAH, 0); reg_w(E_TDLEN, TXN * sizeof(TxDesc));
         reg_w(E_TDH, 0); reg_w(E_TDT, 0); tx_cur = 0;
         reg_w(E_TIPG, 0x0060200A);
         reg_w(E_TCTL, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12));    // enable, pad short packets, collision settings
@@ -1068,7 +1068,7 @@ int net_fetch_http(const char* host, const char* path, char* buf, int max) { ret
 // HTTPS: the same request as above, inside a TLS 1.3 connection (gfx_tls.cpp). The certificate is checked against the site name and
 // the built-in list of authorities. There is NO click-through for a bad certificate: the page simply does not load.
 // =====================================================================================================================
-extern void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);       // gfx_shell.cpp: the CMOS clock
+extern void shell_datetime_utc(int* y, int* mo, int* d, int* h24, int* mi, int* s);   // gfx_shell.cpp: the CMOS clock = UTC (certificates are checked against UTC, never local time)
 // The TLS 1.3 handshake, the certificate checks and the record encryption run in their OWN sandbox box (uapp_tls.cpp, ring 3), not in the kernel:
 // that is the code that reads the most hostile data on the whole machine (whatever a web server, or someone on the wire, sends back).
 // The kernel only opens the TCP connection and passes the bytes through (net_io_send / net_io_recv, see gfx_uapp.cpp UAS_NET_*).
@@ -1091,7 +1091,7 @@ int net_fetch_https_port(const char* host, const char* path, u32 port, char* buf
     int h = tcp_open(ip, port);
     if (h < 0) return -3;
     if (!tcp_wait_open(h, 800)) { tcp_close(h); return -3; }
-    int y, mo, d, hh, mi, s; shell_datetime(&y, &mo, &d, &hh, &mi, &s);
+    int y, mo, d, hh, mi, s; shell_datetime_utc(&y, &mo, &d, &hh, &mi, &s);
     unsigned int date = (unsigned)y * 10000u + (unsigned)mo * 100u + (unsigned)d, time = (unsigned)hh * 10000u + (unsigned)mi * 100u + (unsigned)s;
     int rc = uapp_tls_fetch(h, host, path, date, time, buf, max, &net_tls_err, &net_tls_cert, &net_https_clean, net_tls_text);
     tcp_close(h);

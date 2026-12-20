@@ -101,6 +101,7 @@ for f in gfx*.cpp gapp*.cpp; do
 done
 ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 --oformat binary kernel_entry.o kernel.o kernel_sec.o renderer_bin.o $APPBINS $OBJS -o kernel.bin
 
+# The kernel image may be up to 0x1D0000 = 1,900,544 bytes: it ends where the programs start (0x3E0000). Tested by booting a 1.7 MB kernel.
 # memory: BSS 0x100000..0x1F0000 (zeroed at start-up) | audio DMA 0x200000 | kernel image 0x210000..0x3D0000 (loaded above 1 MB by boot.asm) | programs 0x3E0000
 END=$(ld -m elf_i386 -Ttext 0x210000 -Tbss 0x100000 -e 0x210000 -o /tmp/xie_probe_merge.elf kernel_entry.o kernel.o kernel_sec.o renderer_bin.o $APPBINS $OBJS 2>/dev/null; nm /tmp/xie_probe_merge.elf | awk '$3=="_end"{print $1}')
 if [ -n "$END" ] && [ $((16#$END)) -gt $((16#1F0000)) ]; then
@@ -108,8 +109,8 @@ if [ -n "$END" ] && [ $((16#$END)) -gt $((16#1F0000)) ]; then
     exit 1
 fi
 KERNEL_SIZE=$(stat -c%s kernel.bin)
-echo "kernel.bin is $KERNEL_SIZE bytes (limit 1015808)"
-if [ "$KERNEL_SIZE" -gt 1015808 ]; then
+echo "kernel.bin is $KERNEL_SIZE bytes (limit 1900544)"
+if [ "$KERNEL_SIZE" -gt 1900544 ]; then
     echo "ERROR: kernel.bin is too big"
     exit 1
 fi

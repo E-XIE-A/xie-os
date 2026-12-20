@@ -9,9 +9,9 @@ struct GApp {
     const char* title; const unsigned char* icon16; int cw, ch;
     void (*init)(GWin*); void (*draw)(GWin*, int cx, int cy); bool (*click)(GWin*, int x, int y);
     bool (*move)(GWin*, int x, int y, bool left_down); bool (*release)(GWin*, int x, int y); bool (*key)(GWin*, int key);
-    bool (*tick)(GWin*); void (*close)(GWin*);
+    bool (*tick)(GWin*); void (*close)(GWin*); void (*resize)(GWin*, int cw, int ch);
 };
-struct GWin { bool open; int app; int x, y, w, h; int s[16]; };
+struct GWin { bool open; int app; int x, y, w, h; int s[16]; int cw, ch; bool maxed; int rx, ry, rw, rh; };
 extern const GApp gapp_calc, gapp_sysinfo, gapp_paint, gapp_mines, gapp_clock, gapp_help, gapp_pictures, gapp_code, gapp_image, gapp_video, gapp_media, gapp_explorer, gapp_taskmgr, gapp_control, gapp_assist, gapp_beats;   // (so they get external linkage: uapp_app.cpp finds them)
 #include "uapp_rt.h"
 void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);

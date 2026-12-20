@@ -2,8 +2,8 @@
 #ifndef GFX_H
 #define GFX_H
 
-#define GFX_W 1024   // screen width in pixels
-#define GFX_HT 768   // screen height in pixels
+#define GFX_W 1440   // screen width in pixels
+#define GFX_HT 900   // screen height in pixels (1440x900; boot.asm and sbx.h know these numbers too)
 
 // ---- state (defined in gfx.cpp) ----
 extern bool gfx_ok;            // true once pixel mode is on (QEMU Bochs/VBE "BGA" 800x600x32). false = text mode fallback

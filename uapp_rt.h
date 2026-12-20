@@ -35,6 +35,8 @@ void gfx_char_scaled(int x, int y, unsigned char ch, unsigned int fg, int s);
 unsigned int gfx_mix(unsigned int a, unsigned int b, int t256);
 
 // ---- files (the kernel checks the name and the sizes; a folder that is missing is made on write) ----
+void u_clip_set(const char* text, int len);                              // shared clipboard (all apps, text, up to 4096 bytes)
+int  u_clip_get(char* dst, int room);                                   // bytes copied (0 = empty)
 bool u_drive_ok();
 int  u_file_size(const char* path);                                     // size, -1 = not found, -2 = folder
 int  u_file_read(const char* path, void* dst, int room);                // bytes read, or -1
@@ -60,7 +62,7 @@ void u_win_close(int app);
 void u_win_min(int app);
 void u_win_open(int app);                   // open or focus that app's window (not for opening a file: see gwin_open)
 bool u_set_aname(const char* n);
-void u_set_volume(int v); void u_set_mouse(int v); void u_set_wallpaper(int p);
+void u_set_tz(int minutes_east, int dst); void u_set_volume(int v); void u_set_mouse(int v); void u_set_wallpaper(int p);
 bool u_set_time(int y, int mo, int d, int h, int mi);
 void u_beep(int hz, int cs);
 void gwin_damage_rect(int x, int y, int w, int h);

@@ -22,6 +22,8 @@ struct SysFile { char name[16]; char* data; unsigned int size; bool used; };
 extern SysBlock* heap_first; extern SysFile files[16]; extern char os_name[16]; extern bool disk_present, mouse_present; extern int pointer_speed;
 void apply_pointer_speed(); void beep(unsigned int frequency, unsigned int hundredths);
 void shell_set_datetime(int y, int mo, int d, int h24, int mi);
+void shell_set_timezone(int minutes_east, int dst);                         // gfx_shell.cpp
+void shell_datetime_utc(int* y, int* mo, int* d, int* h24, int* mi, int* s);   // gfx_shell.cpp: the PC's clock, UTC
 
 extern "C" int enter_user(unsigned int entry, unsigned int user_esp, unsigned int page_dir);
 extern "C" void leave_user(int code);
@@ -89,6 +91,8 @@ extern "C" void uapp_crash(const char* why, unsigned int eip, unsigned int addr)
 static inline unsigned int box_end() { return UA_BASE + span_of(g_cur) * 0x400000u; }
 static bool in_box(unsigned int p, unsigned int len) { return p >= UA_BSS && p < box_end() && len <= box_end() - p; }
 // where the kernel may READ for the app (file writes): anywhere in the box (the app's own constants included)
+#define UA_CLIP_MAX 4096
+static char g_clip[UA_CLIP_MAX]; static int g_clip_n = 0;      // the shared clipboard (text only, up to 4 KB)
 static bool in_box_ro(unsigned int p, unsigned int len) { return p >= UA_BASE && p < box_end() && len <= box_end() - p; }
 // A file name coming from the app: absolute, printable, short, no "." or ".." parts, and not under /System (log-on data, settings).
 static bool path_check(const char* in, char* out) {
@@ -147,7 +151,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
         MAIL->text[255] = 0;
         regs[7] = (unsigned int)gfx_text_width(MAIL->text);
     } else if (num == UAS_DATETIME) {
-        int y, mo, d, h, mi, sec; shell_datetime(&y, &mo, &d, &h, &mi, &sec);
+        int y, mo, d, h, mi, sec; shell_datetime(&y, &mo, &d, &h, &mi, &sec);        // local time: the Clock and Settings apps show it
         regs[7] = MAIL->a0 == 0 ? (unsigned int)(y * 512 + mo * 32 + d) : (unsigned int)(h * 4096 + mi * 64 + sec);
     } else if (num == UAS_DRIVE_OK) {
         regs[7] = fat_ok() ? 1 : 0;
@@ -247,6 +251,17 @@ extern "C" void uapp_syscall(unsigned int* regs) {
         asm volatile ("cli");
         g_sbx_cpu = 0; MAIL->ticks = ticks;                                       // waiting for the network is not the app's computing time
         regs[7] = (unsigned int)r;
+    } else if (num == UAS_CLIP_SET) {
+        unsigned int src = (unsigned int)MAIL->a0; int n = MAIL->a1;
+        if (n < 0 || n > UA_CLIP_MAX || (n > 0 && !in_box_ro(src, (unsigned int)n))) uapp_crash("bad clipboard buffer", regs[8], src);
+        for (int i = 0; i < n; i++) g_clip[i] = ((const char*)phys(src))[i];                  // one copy for the whole system, kept in the kernel
+        g_clip_n = n; regs[7] = 0;
+    } else if (num == UAS_CLIP_GET) {
+        unsigned int dst = (unsigned int)MAIL->a0; int room = MAIL->a1;
+        if (room < 0 || room > UA_CLIP_MAX || (room > 0 && !in_box(dst, (unsigned int)room))) uapp_crash("bad clipboard buffer", regs[8], dst);
+        int n = g_clip_n < room ? g_clip_n : room;
+        for (int i = 0; i < n; i++) ((char*)phys(dst))[i] = g_clip[i];
+        regs[7] = (unsigned int)n;
     } else if (num == UAS_RANDOM) {
         unsigned int buf = (unsigned int)MAIL->a0; int n = MAIL->a1;
         if (n < 1 || n > 256 || !in_box(buf, (unsigned int)n)) uapp_crash("bad random buffer", regs[8], buf);
@@ -268,7 +283,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
             scopy_n(u->os_name, os_name, 16); scopy_n(u->wp_path, g_cfg.wp_path, 128); scopy_n(u->aname, g_cfg.assist_name, 16);
             u->sec_login_gate = g_security.login_gate; u->sec_sandbox = g_security.sandbox; { int alive = 0; for (int i = 0; i < UA_SLOTS; i++) if (g_alive[i]) alive++; u->sec_sandboxed = alive; }   // programs running isolated right now: the live app boxes
            
-            u->sec_encryption = g_security.encryption; u->sec_network = net_up() ? 2 : (net_present() ? 1 : 0); u->sec_firewall = net_present() ? 1 : 0;   /* live values: the firewall is part of the network stack */ scopy_n(u->sec_note, g_security.note, 48);
+            u->tz_min = g_cfg.tz_min; u->tz_dst = g_cfg.tz_dst; u->sec_encryption = g_security.encryption; u->sec_network = net_up() ? 2 : (net_present() ? 1 : 0); u->sec_firewall = net_present() ? 1 : 0;   /* live values: the firewall is part of the network stack */ scopy_n(u->sec_note, g_security.note, 48);
             regs[7] = 0;
         } else if (op == UASY_WIN_COUNT) regs[7] = (unsigned int)gwin_count();
         else if (op == UASY_WIN_AT) {
@@ -286,6 +301,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
             while (n < 16 && nm[n]) { if ((unsigned char)nm[n] < 32 || (unsigned char)nm[n] > 126) ok = false; n++; }
             if (ok && n >= 1 && n <= 15) { scopy_n(g_cfg.assist_name, nm, 16); cfg_save(); regs[7] = 0; }
         } else if (op == UASY_SET_VOL) { if ((int)a1 >= 0 && (int)a1 <= 15) { audio_set_volume((int)a1); g_cfg.volume = (int)a1; cfg_save(); regs[7] = 0; } }
+        else if (op == UASY_SET_TZ) { if ((int)a1 >= -720 && (int)a1 <= 840) { g_cfg.tz_min = (int)a1; g_cfg.tz_dst = a2 ? 1 : 0; shell_set_timezone(g_cfg.tz_min, g_cfg.tz_dst); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
         else if (op == UASY_SET_MOUSE) { if ((int)a1 >= 0 && (int)a1 <= 2) { g_cfg.mouse = (int)a1; pointer_speed = (int)a1; apply_pointer_speed(); cfg_save(); regs[7] = 0; } }
         else if (op == UASY_SET_WALL) { if ((int)a1 >= 0 && (int)a1 <= 5) { g_cfg.wp_preset = (int)a1; gfx_wallpaper_set_preset((int)a1); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
         else if (op == UASY_SET_TIME) {

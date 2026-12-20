@@ -11,8 +11,8 @@
 
 static inline int sys(int num) { int r; asm volatile ("int $0x80" : "=a"(r) : "a"(num), "b"(0) : "memory"); return r; }
 
-static int io_send(void*, const uint8_t* d, int n) { UA_MAILBOX->a0 = (int)d; UA_MAILBOX->a1 = n; return sys(UAS_NET_SEND); }
-static int io_recv(void*, uint8_t* b, int n) { UA_MAILBOX->a0 = (int)b; UA_MAILBOX->a1 = n; return sys(UAS_NET_RECV); }
+static int io_send(void*, const uint8_t* d, int n) { UA_MAILBOX->a0 = (__INTPTR_TYPE__)d; UA_MAILBOX->a1 = n; return sys(UAS_NET_SEND); }
+static int io_recv(void*, uint8_t* b, int n) { UA_MAILBOX->a0 = (__INTPTR_TYPE__)b; UA_MAILBOX->a1 = n; return sys(UAS_NET_RECV); }
 static unsigned int io_ticks(void*) { return *(volatile unsigned int*)&UA_MAILBOX->ticks; }      // the kernel refreshes it with every network call
 
 static int slen(const char* s) { int n = 0; while (s[n]) n++; return n; }
@@ -48,7 +48,7 @@ static void fetch() {
     if (end < -2) { q->tls_err = end; scpy(q->errtext, tls_error_text(end, 0), sizeof(q->errtext)); tls_free(tc); q->clean = 0; q->rc = -5; return; }
     if (end == -1) tls_close_notify(tc);
     tls_free(tc);
-    q->len = (unsigned)total; q->data = (unsigned)out; q->rc = total;
+    q->len = (__UINTPTR_TYPE__)total; q->data = (__UINTPTR_TYPE__)out; q->rc = total;
 }
 
 int ua_event(unsigned int cmd) {

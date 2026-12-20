@@ -216,7 +216,7 @@ Many real sites send a copy of a big root (USERTrust, COMODO ...) that is *cross
 * **Trust limit (honest):** the box does the certificate checks, so a box that was taken over could claim a certificate is valid for that one connection. It still cannot touch the kernel, the disk, other apps or any other connection, and it only lives for one page.
 * **Needs a free box:** if all six boxes are busy, the page shows "The secure connection needs a free sandbox box" (close an app and reload).
 * **Tests (private test root and a local HTTPS server):** a small page loads with the lock; a 180 KB page loads (this found and fixed a limit that was too small for the largest TLS record); a certificate for another name is refused ("different web site name"). Attack keys in the test build: `6` (network bytes into kernel memory), `7` (send kernel memory out), `8` (random bytes into kernel memory) all stop the app ("bad network buffer", "bad random buffer"); `9` (good buffers from an app that is not the TLS box) is refused and the app lives on. Fixed on the way: system calls run with interrupts off, so waiting for the network froze the machine; the network calls now allow interrupts while they wait.
-* **Kernel space:** `kernel.bin` 992,952 bytes of the 1,015,808 byte limit.
+* **Kernel space:** `kernel.bin` 992,952 bytes of the 1,900,544 byte limit (raised from 1,015,808).
 
 ## New app: Beats, the beat maker (December 20, 2026)
 * A drum machine and tone maker: 16 steps, six rows (Kick, Snare, Hat, Clap, Bass, Lead), tempo 60 to 200 BPM, three demo patterns. Click squares to switch them on; Bass and Lead squares cycle through five notes.
@@ -224,7 +224,7 @@ Many real sites send a copy of a big root (USERTrust, COMODO ...) that is *cross
 * While it plays it asks for 20 redraws a second (play marker and topping up the sound about two seconds ahead). Keep the window open while playing: a minimised window is not redrawn, so the sound runs out after about two seconds. Closing the window stops the sound. Changes to the pattern are heard after about two seconds; a tempo change restarts the loop.
 * If the Media Player or Video Editor is playing, Beats says "Stop the Media Player first" (one sound at a time).
 * Tests: window and Start menu entry look right; Play makes a steady beat (captured sound has the kick and snare rhythm, no more than 0.1% of samples at full scale), the marker follows the beat, Stop stops it.
-* Kernel size: `kernel.bin` is about 1,005 KB of the 1,015,808 byte limit, so little room is left; the next big feature needs the 64-bit move or more -Os.
+* Kernel size: `kernel.bin` is about 1,005 KB of the 1,900,544 byte limit; about 890 KB of room is left.
 
 ### Fix: a page picture downloaded over https crashed the machine (December 20, 2026)
 * **What happened:** the page renderer (ring 3) asks the kernel to download pictures. Over https that started the TLS box from inside the renderer's own request, and the box switch overwrote the one saved return point, stack and page tables the renderer needed. The renderer came back with the wrong page tables: red XIE STOP screen ("tried to RUN code it may not run (NX)", address 04000C61). It showed up on Wikipedia, which has pictures; `example.com` has none.

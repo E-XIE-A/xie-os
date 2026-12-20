@@ -33,7 +33,7 @@ extern "C" void* memset(void* d, int v, unsigned int n) {
 }
 extern "C" void* memmove(void* d, const void* s, unsigned int n) {
     void* r = d;
-    if ((unsigned int)d <= (unsigned int)s || (unsigned int)d >= (unsigned int)s + n) {
+    if ((__UINTPTR_TYPE__)d <= (__UINTPTR_TYPE__)s || (__UINTPTR_TYPE__)d >= (__UINTPTR_TYPE__)s + n) {
         memcpy(d, s, n);
     } else {
         void* dd = (char*)d + n - 1;
@@ -52,7 +52,7 @@ static inline void gfxi_outw(unsigned short p, unsigned short v) { asm volatile 
 static inline unsigned short gfxi_inw(unsigned short p) { unsigned short v; asm volatile ("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
 
 // ---- state ----
-static unsigned int* gfxi_back = (unsigned int*)0x2100000;
+static unsigned int* gfxi_back = (unsigned int*)0x5800000;       // 1440*900*4 = 5.2 MB, in the free 88..96 MB gap (above the renderer box, below the app boxes)
 static volatile unsigned int* gfxi_lfb = 0;
 static int gfxi_pitch = GFX_W;                    // pixels per row in the framebuffer (a BIOS mode can pad rows)
 static unsigned char gfxi_font[4096];
@@ -118,9 +118,9 @@ static void gfxi_enable_sse() {
     unsigned int a = 1, b, c, d;
     asm volatile ("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
     if (!(d & (1u << 25)) || !(d & (1u << 24))) return;      // bit 25 = SSE, bit 24 = FXSR
-    unsigned int cr0, cr4;
+    __UINTPTR_TYPE__ cr0, cr4;                               // register-sized
     asm volatile ("mov %%cr0, %0" : "=r"(cr0));
-    cr0 &= ~(1u << 2);                                       // clear EM: do not emulate the FPU/SSE
+    cr0 &= ~(1ul << 2);                                       // clear EM: do not emulate the FPU/SSE
     cr0 |= (1u << 1);                                        // set MP
     asm volatile ("mov %0, %%cr0" : : "r"(cr0));
     asm volatile ("mov %%cr4, %0" : "=r"(cr4));
@@ -655,8 +655,8 @@ void gfx_text_glow(int x, int y, const char* s, unsigned int fg) {
 #define WP_Q 4
 #define WP_W (GFX_W / WP_Q)
 #define WP_H (GFX_HT / WP_Q)
-static unsigned int* gfxi_wall = (unsigned int*)0x2500000;       // GFX_W*GFX_HT*4 bytes (3 MB), below the 64 MB RAM limit
-static unsigned char* const wp_small = (unsigned char*)0x2850000;     // high RAM (see note in gapp_paint.cpp)
+static unsigned int* gfxi_wall = (unsigned int*)0x7800000;       // GFX_W*GFX_HT*4 bytes (5.2 MB) at 120 MB, above the app boxes (needs the 128 MB the PC is started with)
+static unsigned char* const wp_small = (unsigned char*)0x7E00000;     // 360*225*3 bytes, at 126 MB
 
 static int wp_glow(int dx, int dy, int r) {                       // 0..256, smooth round falloff
     int d2 = dx * dx + dy * dy, r2 = r * r;
@@ -671,14 +671,15 @@ static void wp_aurora() {
         for (int x = 0; x < WP_W; x++) {
             int r = 6 + (y * 6) / WP_H, g = 20 + (y * 40) / WP_H, b = 36 + (y * 34) / WP_H;     // dark blue-teal vertical gradient
             int t;
-            t = wp_glow(x - 55, y - 175, 150) * 200 / 256;  r += t * 70 / 256;  g += t * 230 / 256;  b += t * 160 / 256;   // green glow bottom left
-            t = wp_glow(x - 205, y - 15, 125) * 150 / 256;  r += t * 40 / 256;  g += t * 110 / 256;  b += t * 220 / 256;   // blue glow top right
-            t = wp_glow(x - 150, y - 115, 95) * 100 / 256;  r += t * 30 / 256;  g += t * 170 / 256;  b += t * 170 / 256;   // teal glow centre
+            int ux = x * 256 / WP_W, uy = y * 192 / WP_H;                          // the picture is designed on a 256 x 192 grid; scale it to any screen size
+            t = wp_glow(ux - 55, uy - 175, 150) * 200 / 256;  r += t * 70 / 256;  g += t * 230 / 256;  b += t * 160 / 256;   // green glow bottom left
+            t = wp_glow(ux - 205, uy - 15, 125) * 150 / 256;  r += t * 40 / 256;  g += t * 110 / 256;  b += t * 220 / 256;   // blue glow top right
+            t = wp_glow(ux - 150, uy - 115, 95) * 100 / 256;  r += t * 30 / 256;  g += t * 170 / 256;  b += t * 170 / 256;   // teal glow centre
             // two soft light streaks
-            int d = wp_abs(90 * x + 256 * (y - 150)) / 271;                       // distance to the line (0,150)-(256,60)
-            if (d < 16) { t = 256 - d * 16; t = (t * t) >> 8; t = t * 70 / 256; int fade = 256 - wp_abs(x - 110) * 256 / 190; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 120 / 256; g += t * 255 / 256; b += t * 220 / 256; }
-            d = wp_abs(70 * x + 256 * (y - 120)) / 265;
-            if (d < 10) { t = 256 - d * 25; t = (t * t) >> 8; t = t * 45 / 256; int fade = 256 - wp_abs(x - 170) * 256 / 170; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 90 / 256; g += t * 220 / 256; b += t * 255 / 256; }
+            int d = wp_abs(90 * ux + 256 * (uy - 150)) / 271;                       // distance to the line (0,150)-(256,60)
+            if (d < 16) { t = 256 - d * 16; t = (t * t) >> 8; t = t * 70 / 256; int fade = 256 - wp_abs(ux - 110) * 256 / 190; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 120 / 256; g += t * 255 / 256; b += t * 220 / 256; }
+            d = wp_abs(70 * ux + 256 * (uy - 120)) / 265;
+            if (d < 10) { t = 256 - d * 25; t = (t * t) >> 8; t = t * 45 / 256; int fade = 256 - wp_abs(ux - 170) * 256 / 170; if (fade < 0) fade = 0; t = t * fade / 256; r += t * 90 / 256; g += t * 220 / 256; b += t * 255 / 256; }
             if (r > 255) r = 255;
             if (g > 255) g = 255;
             if (b > 255) b = 255;

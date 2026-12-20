@@ -1,21 +1,21 @@
-# XIE — a hobby operating system
+# XIE: a hobby operating system
 
-XIE is a small operating system written from scratch in **x86 assembly and C++**. It boots on a PC (or in the QEMU emulator) into a **1024x768 Windows Vista / Aero-style desktop** with a log-on screen, a Start menu, draggable windows, and a handful of apps: files, text editor, pictures, music and video player, paint, games and more.
-
-> **Older versions** of this README described an 800x600 "Windows 2000" look. That is gone. XIE is now 1024x768 and Vista-styled.
+XIE is an operating system written from scratch in **x86 assembly and C++**. It boots in the QEMU emulator into a **1440x900 Windows Vista / Aero-style desktop** with a log-on screen, a Start menu, resizable windows and a set of everyday apps. The long-term goal is a secure, daily-usable OS where every driver is written in-house.
 
 ## Features
 
-- Own boot loader, kernel, window manager, and drivers (no libraries, no host OS underneath)
-- 1024x768, 32-bit colour (VBE graphics), translucent "glass" window style, smooth dirty-rectangle redrawing
-- Vista-style **log-on screen** with several profiles and optional passwords
-- Start menu, taskbar, desktop icons, draggable windows, minimize / close
-- **FAT32 data drive** (the same format Windows reads), with a **Files** app: copy, cut, paste, rename, delete, drag and drop
-- **Media Player**: WAV music and `.xvd` video (made from MP3/MP4 etc. by a helper script), Sound Blaster 16 sound
-- **Pictures**: BMP and baseline JPEG viewer (from-scratch JPEG decoder), set wallpaper
-- Notepad, Calculator, Clock/Calendar, Paint, Snake, Minesweeper, Terminal, Task Manager, Settings, Help, System Info
+- Own boot loader, kernel, window manager and drivers (no libraries, no host OS underneath)
+- 1440x900, 32-bit colour (VBE), translucent "glass" windows, dirty-rectangle redrawing
+- **Resizable and maximisable windows** (drag the bottom-right corner, or use the maximise button), **Alt+Tab** to switch windows
+- **Shared clipboard** between apps (Ctrl+C / X / V), text selection in Notepad
+- **Apps run in isolated ring 3 boxes**, each in its own address space; they draw through a command list that the kernel clips, and talk to the kernel only through system calls
+- Vista-style **log-on screen** with profiles; passwords hashed with Argon2id, with a lockout
+- **FAT32 data drive** (the format Windows reads), with a **Files** app: copy, cut, paste, rename, drag and drop, and a **Trash** (deleted files go to /Trash until you empty it)
+- **Web** app with its own HTML engine and **TLS 1.3 client** (certificate and site name always checked); files the browser cannot show are saved to /Downloads
+- **Settings**: personalise, date and time, **time zone** (with US summer time), sound and mouse
+- Media Player (WAV music, `.xvd` video), Pictures (BMP and JPEG viewer, from-scratch decoder), Paint, Notepad, Code editor, Calculator, Clock, Terminal, Task Manager, Snake, Minesweeper and more
 - Settings are saved to the data drive (`/System/settings.txt`)
-- Experimental: boots from a **BIOS USB stick** (see [docs/usb-boot.md](docs/usb-boot.md))
+- Kernel hardening: stack canary, always-on paging, read-only kernel code, unmapped NULL page, NX (PAE paging)
 
 ## Quick start
 
@@ -27,14 +27,10 @@ You need: Windows with **WSL** (Ubuntu) for building, **QEMU** for running, and 
    cd /mnt/c/XIE
    bash build.sh
    ```
-   This makes `os.img` (boot sector + kernel + 3 tiny demo programs).
-3. Make the data drive (first time, or when you change media): `python tools/pack_media.py`  
-   (needs `ffmpeg` only if you add MP3/MP4 etc.; see [docs/drive.md](docs/drive.md))
-4. Run in PowerShell:
-   - `.\run.ps1` — normal QEMU run (OS disk + data drive + sound card)
-   - `.\run-usb.ps1` — run from the single-disk USB-style image `xie-usb.img`
-
-**Heads-up:** `run.ps1` was not present in the copy of the folder this documentation was written from; only `run-usb.ps1` was. If you don't have `run.ps1`, the in-OS Help says QEMU needs the data drive as the third IDE drive: `-drive format=raw,file=xie-drive.vhd,if=ide,index=2`, plus `-m 64` and `-device sb16,audiodev=snd0` for sound. Check `run-usb.ps1` for a working example of the audio flags.
+   This makes `os.img`.
+3. Make the data drive (first time, or when you change media): `python tools/pack_media.py`
+   (needs `ffmpeg` only if you add MP3/MP4 files; see [docs/drive.md](docs/drive.md))
+4. Run in PowerShell: `powershell -ExecutionPolicy Bypass -File .\run.ps1`
 
 Always shut down from the Start menu so the data drive is written properly.
 
@@ -44,12 +40,11 @@ Always shut down from the Start menu so the data drive is written properly.
 |---|---|
 | [docs/apps.md](docs/apps.md) | Every app and its keyboard shortcuts |
 | [docs/drive.md](docs/drive.md) | The FAT32 data drive, adding files, supported formats |
-| [docs/drive-encryption.md](docs/drive-encryption.md) | `passwd` and whole-drive encryption (`driveenc`) |
-| [docs/usb-boot.md](docs/usb-boot.md) | Booting from a USB stick (**experimental**) |
+| [docs/drive-encryption.md](docs/drive-encryption.md) | `passwd` and whole-drive encryption |
 | [docs/architecture.md](docs/architecture.md) | Boot flow, memory map, window manager |
-| [docs/media-player.md](docs/media-player.md) | Media Player details (some parts are from an older version; see note inside) |
-
-## Screenshots
+| [docs/security.md](docs/security.md) | The honest list of what is and is not protected |
+| [docs/64bit-plan.md](docs/64bit-plan.md) | The staged plan for moving to 64-bit |
+| [docs/usb-boot.md](docs/usb-boot.md) | Booting from a USB stick (experimental) |
 
 ## Screenshots
 
@@ -61,24 +56,14 @@ Always shut down from the Start menu so the data drive is written properly.
 
 ## Known limitations
 
-- **No networking** at all.
-- **No USB drivers.** On real hardware the keyboard and mouse only work if the BIOS emulates PS/2 for USB devices; storage is reached through BIOS calls.
-- **USB boot is experimental and untested on real hardware.** It has only been run in QEMU.
-- **No PNG** and **no progressive JPEG** (baseline JPEG and BMP only).
-- **No real multitasking:** apps are windows that the window manager redraws and ticks (once a second); there are no separate processes for them.
-- Needs **legacy BIOS / CSM** boot, not UEFI.
+- **Runs in QEMU only so far.** Real hardware needs UEFI boot, AHCI/NVMe, USB and sound drivers (all planned, all to be written in-house).
+- **32-bit today.** A 64-bit move is planned in stages (see `docs/64bit-plan.md`).
+- **No WiFi.** Networking work is on hold.
+- **No JavaScript** in the Web app, so many modern sites will not work.
+- Needs legacy BIOS / CSM boot, not UEFI.
 - Audio needs a Sound Blaster 16 (QEMU `-device sb16`).
-- Fixed 64 MB RAM layout; kernel image limited to 393,216 bytes.
-- The old text-mode apps (Notes, Terminal, Snake...) still exist inside windows.
+- Kernel image limited to 1,900,544 bytes; QEMU runs with 128 MB of RAM.
 
 ## Credits
 
-Built by the XIE author. Source link in the in-OS About topic: github.com/E-XIE-A/xie-os.
-
-## Security and boot update
-* Two-stage boot loader that loads the kernel above 1 MB (`docs/boot.md`): room to grow to about 1 MB.
-* Log-on passwords are Argon2id with salts and a lockout; profiles also live on the data drive so USB-only boots keep them.
-* Kernel hardening: stack canary, always-on paging, read-only kernel code, unmapped NULL page, NX (PAE paging: data and stacks can not be run as code).
-* Terminal commands `lock <path>` / `unlock <path>` encrypt and decrypt files with a password.
-* The Web app loads `https://` pages with XIE's own TLS 1.3 client (certificate and site name always checked, no click-through) and plain `http://` pages after a warning.
-* Read `docs/security.md` for the honest list of what is and is not protected.
+Built by the XIE author. Source: github.com/E-XIE-A/xie-os

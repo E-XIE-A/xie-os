@@ -92,14 +92,14 @@ static inline uint32_t tsc_high() {
 // We use this as a tiny lock: while interrupts are off no other task and no interrupt
 // handler can touch the random generator's state.
 static inline uint32_t irq_save() {
-    uint32_t flags;
-    asm volatile("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
-    return flags;
+    __UINTPTR_TYPE__ flags;                                  // register-sized, so this works in 32-bit and 64-bit code
+    asm volatile("pushf; pop %0; cli" : "=r"(flags) : : "memory");
+    return (uint32_t)flags;
 }
 
 // Puts the CPU flags back (this re-enables interrupts only if they were on before).
 static inline void irq_restore(uint32_t flags) {
-    asm volatile("pushl %0; popfl" : : "r"(flags) : "memory", "cc");
+    asm volatile("push %0; popf" : : "r"((__UINTPTR_TYPE__)flags) : "memory", "cc");
 }
 
 // Asks the CPU what it can do (CPUID leaf 1). ecx bit 30 = RDRAND, edx bit 4 = RDTSC.

@@ -168,6 +168,53 @@ static unsigned char cmos_read(unsigned char reg) {
     sh_outb(0x70, reg);
     return sh_inb(0x71);
 }
+// ---- time zone: the PC's built-in clock is kept in UTC; what XIE shows is UTC + the zone (+ 1 hour in summer time) ----
+static int g_tz_min = 0, g_tz_dst = 0;
+static bool leap_year(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static int days_in_mon(int y, int m) { static const int dm[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 }; return m == 2 && leap_year(y) ? 29 : dm[m - 1]; }
+static int days_from_civil(int y, int m, int d) {            // days since 1970-01-01 (Howard Hinnant's algorithm, 32-bit safe)
+    y -= m <= 2; int era = (y >= 0 ? y : y - 399) / 400; int yoe = y - era * 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1; int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+static void civil_from_days(int z, int* y, int* m, int* d) {
+    z += 719468; int era = (z >= 0 ? z : z - 146096) / 146097; int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; int yy = yoe + era * 400;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100); int mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1; *m = mp + (mp < 10 ? 3 : -9); *y = yy + (*m <= 2);
+}
+static int minutes_of(int y, int mo, int d, int h, int mi) { return days_from_civil(y, mo, d) * 1440 + h * 60 + mi; }   // minutes since 1970 (fits in 32 bits until 2038+ ... see below)
+static int sunday_on_or_after(int y, int m, int d) { int wd = (days_from_civil(y, m, d) + 4) % 7; if (wd < 0) wd += 7; return d + (7 - wd) % 7; }   // 1970-01-01 was a Thursday (4); 0 = Sunday
+static bool dst_at_utc(int y, int mo, int d, int h, int mi) {      // is US summer time in force at this UTC moment?
+    if (!g_tz_dst) return false;
+    int now = minutes_of(y, mo, d, h, mi);
+    int start = minutes_of(y, 3, sunday_on_or_after(y, 3, 8), 2, 0) - g_tz_min;            // 2nd Sunday of March, 02:00 local standard time
+    int end = minutes_of(y, 11, sunday_on_or_after(y, 11, 1), 2, 0) - (g_tz_min + 60);     // 1st Sunday of November, 02:00 local summer time
+    return now >= start && now < end;
+}
+static void utc_to_local(int* y, int* mo, int* d, int* h, int* mi) {
+    int off = g_tz_min + (dst_at_utc(*y, *mo, *d, *h, *mi) ? 60 : 0);
+    int tot = (*h) * 60 + (*mi) + off;                                 // minutes into the day, may fall outside 0..1439
+    int dayshift = 0; while (tot < 0) { tot += 1440; dayshift--; } while (tot >= 1440) { tot -= 1440; dayshift++; }
+    if (dayshift) civil_from_days(days_from_civil(*y, *mo, *d) + dayshift, y, mo, d);
+    *h = tot / 60; *mi = tot % 60;
+}
+static void local_to_utc(int* y, int* mo, int* d, int* h, int* mi) {   // for "Set the clock": what the user typed is local time
+    int ly = *y, lmo = *mo, ld = *d, lh = *h, lmi = *mi;
+    for (int pass = 0; pass < 2; pass++) {                              // try without, then with, the summer-time hour
+        int off = g_tz_min + (pass ? 60 : 0);
+        int tot = lh * 60 + lmi - off; int dayshift = 0;
+        while (tot < 0) { tot += 1440; dayshift--; } while (tot >= 1440) { tot -= 1440; dayshift++; }
+        int uy = ly, um = lmo, ud = ld;
+        if (dayshift) civil_from_days(days_from_civil(ly, lmo, ld) + dayshift, &uy, &um, &ud);
+        bool dst = dst_at_utc(uy, um, ud, tot / 60, tot % 60);
+        if (dst == (pass == 1)) { *y = uy; *mo = um; *d = ud; *h = tot / 60; *mi = tot % 60; return; }
+    }
+    int tot = lh * 60 + lmi - g_tz_min; int dayshift = 0; while (tot < 0) { tot += 1440; dayshift--; } while (tot >= 1440) { tot -= 1440; dayshift++; }
+    *y = ly; *mo = lmo; *d = ld; if (dayshift) civil_from_days(days_from_civil(ly, lmo, ld) + dayshift, y, mo, d); *h = tot / 60; *mi = tot % 60;
+}
+static void update_clock();
+void shell_set_timezone(int minutes_east, int dst) { g_tz_min = minutes_east; g_tz_dst = dst ? 1 : 0; update_clock(); }
 static void update_clock() {
     int guard = 0;
     while ((cmos_read(0x0A) & 0x80) && guard < 100000) guard++;
@@ -196,8 +243,22 @@ static void update_clock() {
         yy = (yy & 0x0F) + (yy >> 4) * 10;
     }
     g_date_d = dd; g_date_m = mo; g_date_y = 2000 + yy;
+    // the numbers above are UTC (what the PC's clock holds): turn them into the user's local time
+    { int h24 = h % 12 + (pmflag ? 12 : 0), uy = g_date_y, um = mo, ud = dd, um2 = m;
+      utc_to_local(&uy, &um, &ud, &h24, &um2);
+      g_date_y = uy; g_date_m = um; g_date_d = ud; g_clock_m = um2; g_clock_pm = h24 >= 12; g_clock_h = h24 % 12 == 0 ? 12 : h24 % 12; }
 }
-void shell_set_datetime(int y, int mo, int d, int h24, int mi) {     // writes the CMOS clock (Settings > Date and Time)
+void shell_datetime_utc(int* y, int* mo, int* d, int* h24, int* mi, int* sec) {      // the PC's clock as it is (UTC): for certificate checks
+    int guard = 0; while ((cmos_read(0x0A) & 0x80) && guard < 100000) guard++;
+    unsigned char b = cmos_read(0x0B);
+    int vals[6] = { cmos_read(9), cmos_read(8), cmos_read(7), cmos_read(4), cmos_read(2), cmos_read(0) };
+    bool pm = false; if (!(b & 2)) { pm = (vals[3] & 0x80) != 0; vals[3] &= 0x7F; }
+    if (!(b & 4)) for (int i = 0; i < 6; i++) vals[i] = (vals[i] & 0x0F) + (vals[i] >> 4) * 10;
+    if (!(b & 2)) { vals[3] %= 12; if (pm) vals[3] += 12; }
+    *y = 2000 + vals[0]; *mo = vals[1]; *d = vals[2]; *h24 = vals[3]; *mi = vals[4]; *sec = vals[5];
+}
+void shell_set_datetime(int y, int mo, int d, int h24, int mi) {     // Settings > Date and Time: the user types LOCAL time; the PC's clock gets UTC
+    local_to_utc(&y, &mo, &d, &h24, &mi);
     unsigned char b = cmos_read(0x0B);
     bool bin = (b & 4) != 0, h24mode = (b & 2) != 0;
     auto enc = [&](int v) -> unsigned char { return bin ? (unsigned char)v : (unsigned char)(((v / 10) << 4) | (v % 10)); };

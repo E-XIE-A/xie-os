@@ -38,8 +38,8 @@ struct Ev { int code; int x; int y; };
 
 struct TextApp {
     int state;
-    unsigned int esp;                    // saved stack pointer of the app while it is not running
-    unsigned int caller_esp;             // saved stack pointer of the desktop while the app runs
+    __UINTPTR_TYPE__ esp;                // saved stack pointer of the app while it is not running
+    __UINTPTR_TYPE__ caller_esp;         // saved stack pointer of the desktop while the app runs
     unsigned char* stack;
     unsigned short* shadow;              // its private 80x25 screen
     unsigned int term_mem[8];            // storage for the app's Terminal object (16 bytes used)
@@ -64,7 +64,30 @@ int co_mx = 0, co_my = 0;
 // ---- the context switch ----
 // co_switch(&save, to): push the registers the C++ ABI says we must keep, store esp in *save,
 // load the other stack pointer, pop the other side's registers and "return" into it.
-extern "C" void co_switch(unsigned int* save_esp, unsigned int new_esp);
+extern "C" void co_switch(__UINTPTR_TYPE__* save_esp, __UINTPTR_TYPE__ new_esp);
+#ifdef __x86_64__
+// 64-bit version: the ABI says rbx, rbp and r12-r15 must be kept; the two arguments arrive in rdi and rsi.
+asm(
+    ".text\n"
+    ".globl co_switch\n"
+    "co_switch:\n"
+    "    pushq %rbx\n"
+    "    pushq %rbp\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    movq %rsp, (%rdi)\n"
+    "    movq %rsi, %rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rbp\n"
+    "    popq %rbx\n"
+    "    ret\n"
+);
+#else
 asm(
     ".text\n"
     ".globl co_switch\n"
@@ -83,6 +106,7 @@ asm(
     "    popl %ebx\n"
     "    ret\n"
 );
+#endif
 
 // First code that runs on a new app stack.
 static void co_entry() {
@@ -264,14 +288,18 @@ void textwin_start(int i, int wx, int wy) {
     }
     kt_term_init(a.term_mem, a.shadow);           // clears the private screen
     // Build the first stack frame so that the first co_switch "returns" into co_entry.
-    unsigned int* top = (unsigned int*)(((unsigned int)(a.stack + STACK_BYTES)) & ~15u);
+    __UINTPTR_TYPE__* top = (__UINTPTR_TYPE__*)(((__UINTPTR_TYPE__)(a.stack + STACK_BYTES)) & ~(__UINTPTR_TYPE__)15);
     top--; *top = 0;                              // fake return address of co_entry (never used)
-    top--; *top = (unsigned int)co_entry;         // popped by the 'ret' in co_switch
+    top--; *top = (__UINTPTR_TYPE__)co_entry;         // popped by the 'ret' in co_switch
+#ifdef __x86_64__
+    for (int r = 0; r < 6; r++) { top--; *top = 0; }   // rbx, rbp, r12, r13, r14, r15
+#else
     top--; *top = 0;                              // ebx
     top--; *top = 0;                              // esi
     top--; *top = 0;                              // edi
     top--; *top = 0;                              // ebp
-    a.esp = (unsigned int)top;
+#endif
+    a.esp = (__UINTPTR_TYPE__)top;
     a.state = S_ALIVE;
     beep(1400, 4);
     resume(i);                                    // run to the first read_key()

@@ -7,6 +7,7 @@
 
 extern int pointer_speed;               // kernel.cpp
 void apply_pointer_speed();             // kernel.cpp
+void shell_set_timezone(int minutes_east, int dst);    // gfx_shell.cpp
 bool pictures_wallpaper_from_path(const char* path);   // gapp_pictures.cpp
 
 XieCfg g_cfg;
@@ -18,6 +19,7 @@ static int num(char* o, int v) { char t[12]; int n = 0, l = 0; if (v <= 0) t[n++
 
 void cfg_init() {
     g_cfg.wp_preset = 0; g_cfg.wp_path[0] = 0; g_cfg.volume = audio_volume(); g_cfg.mouse = pointer_speed; scpy(g_cfg.assist_name, "ARC", 16);
+    g_cfg.tz_min = 0; g_cfg.tz_dst = 0;
     static char text[1024];
     unsigned int got = 0;
     if (fat_ok() && fat_read_file("/System/settings.txt", text, sizeof(text) - 1, &got)) {
@@ -31,6 +33,8 @@ void cfg_init() {
             if (*eq == '=') {
                 *eq++ = 0;
                 if (!slen(line)) {}
+                else if (line[0] == 't') { bool neg = eq[0] == '-'; int v = toint(eq + (neg ? 1 : 0)); g_cfg.tz_min = neg ? -v : v; }     // timezone=-420
+                else if (line[0] == 'd') g_cfg.tz_dst = toint(eq) ? 1 : 0;                  // dst=1
                 else if (line[0] == 'a') { if (eq[0]) scpy(g_cfg.assist_name, eq, 16); }  // assistant
                 else if (line[0] == 'w' && line[1] == 'a' && line[2] == 'l' && line[3] == 'l' && line[4] == 'p' && line[5] == 'a' && line[6] == 'p' && line[7] == 'e' && line[8] == 'r' && line[9] == 'p') scpy(g_cfg.wp_path, eq, 128);   // wallpaperpath
                 else if (line[0] == 'w') g_cfg.wp_preset = toint(eq);                      // wallpaper
@@ -43,18 +47,22 @@ void cfg_init() {
     if (g_cfg.volume < 0 || g_cfg.volume > 15) g_cfg.volume = 12;
     if (g_cfg.mouse < 0 || g_cfg.mouse > 2) g_cfg.mouse = 1;
     if (g_cfg.wp_preset < 0 || g_cfg.wp_preset > 6) g_cfg.wp_preset = 0;
+    if (g_cfg.tz_min < -720 || g_cfg.tz_min > 840) { g_cfg.tz_min = 0; g_cfg.tz_dst = 0; }
+    shell_set_timezone(g_cfg.tz_min, g_cfg.tz_dst);
     audio_set_volume(g_cfg.volume);
     pointer_speed = g_cfg.mouse; apply_pointer_speed();
 }
 
 bool cfg_save() {
     if (!fat_ok()) return false;
-    char t[300]; int n = 0;
+    char t[400]; int n = 0;
     scpy(t, "wallpaper=", 300); n = slen(t); n += num(t + n, g_cfg.wp_preset); t[n++] = '\n';
     scpy(t + n, "wallpaperpath=", 300 - n); n += slen(t + n); scpy(t + n, g_cfg.wp_path, 300 - n); n += slen(t + n); t[n++] = '\n';
     scpy(t + n, "volume=", 300 - n); n += slen(t + n); n += num(t + n, g_cfg.volume); t[n++] = '\n';
     scpy(t + n, "mouse=", 300 - n); n += slen(t + n); n += num(t + n, g_cfg.mouse); t[n++] = '\n';
     scpy(t + n, "assistant=", 300 - n); n += slen(t + n); scpy(t + n, g_cfg.assist_name, 300 - n); n += slen(t + n); t[n++] = '\n';
+    scpy(t + n, "timezone=", 400 - n); n += slen(t + n); if (g_cfg.tz_min < 0) t[n++] = '-'; n += num(t + n, g_cfg.tz_min < 0 ? -g_cfg.tz_min : g_cfg.tz_min); t[n++] = '\n';
+    scpy(t + n, "dst=", 400 - n); n += slen(t + n); n += num(t + n, g_cfg.tz_dst); t[n++] = '\n';
     unsigned int c; fat_mkdir(fat_root(), "System", &c);
     return fat_write_file("/System/settings.txt", t, (unsigned)n);
 }

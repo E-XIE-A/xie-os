@@ -11,9 +11,9 @@
 #include "gfx_assets.h"
 #include "gfx_web.h"
 #include "gfx_html.h"
+#include "gfx_fat.h"
 
-#define PW 900                 // client size (set by the window manager contract)
-#define PH 600
+static int PW = 900, PH = 600;   // client size: changes when the window is maximised or resized
 #define TAB_Y 0                // y of the tab bar
 #define TAB_H 26
 #define TB_Y 26                // tool bar (buttons + address bar)
@@ -98,6 +98,47 @@ static void host_of(const char* url, char* host) { WebUrl u; host[0] = 0; if (we
 static void drop_page() { if (page) html_free(page); page = 0; info = 0; hover = -1; findopen = ffocus = false; fcount = 0; }
 
 // Loads the address of the active tab's current history entry and shows it.
+// ---- downloads: a page that is not for showing (a zip, a pdf, a song ...) is saved into /Downloads and a small page says so ----
+static bool is_download_mime(const char* m) {
+    if (sstart(m, "application/xhtml") || sstart(m, "application/xml")) return false;
+    return sstart(m, "application/") || sstart(m, "audio/") || sstart(m, "video/") || sstart(m, "font/");
+}
+static void put_num(char* d, unsigned v, int n) {          // appends the number v (no 64-bit maths) to the text d
+    char t[12]; int k = 0; if (!v) t[k++] = '0'; while (v) { t[k++] = (char)('0' + v % 10); v /= 10; }
+    int l = slen(d); while (k && l < n - 1) d[l++] = t[--k]; d[l] = 0;
+}
+static void put_str(char* d, const char* s, int n) { int l = slen(d); scpy(d + l, s, n - l); }
+// Saves the bytes under a safe name taken from the address. Returns a page (web_alloc memory) telling what happened.
+static unsigned char* save_download(const char* url, const unsigned char* d, unsigned int len, unsigned int* outlen) {
+    char name[40]; int n = 0;
+    const char* p = url; for (const char* q = url; *q && *q != '?' && *q != '#'; q++) if (*q == '/') p = q + 1;     // after the last "/"
+    for (; *p && *p != '?' && *p != '#' && n < 31; p++) { char ch = *p; if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_') name[n++] = ch; }
+    name[n] = 0;
+    if (n == 0 || name[0] == '.') scpy(name, "download.bin", 40);
+    char note[160]; note[0] = 0; bool ok = false;
+    if (!fat_ok()) scpy(note, "There is no data drive, so nothing could be saved.", 160);
+    else {
+        FatEntry t; unsigned int dir = 0; bool have = fat_resolve("/Downloads", &t) && (t.attr & FAT_DIR);
+        if (have) dir = t.cluster; else have = fat_mkdir(fat_root(), "Downloads", &dir);
+        if (have) {
+            char nm[48]; scpy(nm, name, 40);
+            for (int k = 1; k < 20 && fat_find(dir, nm, &t); k++) { nm[0] = 0; put_num(nm, (unsigned)k, 8); put_str(nm, "-", 8); put_str(nm, name, 48); }    // name taken: 1-name, 2-name ...
+            FatWriter w;
+            ok = fat_wopen(dir, nm, &w) && fat_wwrite(&w, d, len);
+            if (ok) ok = fat_wclose(&w);
+            if (ok) { scpy(note, "Saved as /Downloads/", 160); put_str(note, nm, 160); }
+        }
+        if (!ok && !note[0]) scpy(note, "Could not save it (the drive may be full).", 160);
+    }
+    char* out = (char*)web_alloc(600);
+    if (!out) return 0;
+    out[0] = 0;
+    put_str(out, "<html><head><title>Download</title></head><body><h2>", 600); put_str(out, ok ? "Download saved" : "Download failed", 600);
+    put_str(out, "</h2><p>", 600); put_str(out, note, 600); put_str(out, "</p><p>Size: ", 600); put_num(out, len, 600);
+    put_str(out, " bytes.</p><p>Web never runs what it downloads. Find it in the Files app, in the Downloads place.</p></body></html>", 600);
+    *outlen = (unsigned)slen(out);
+    return (unsigned char*)out;
+}
 static void show_current(int newscroll) {
     Tab* t = &tabs[cur];
     drop_page(); warn_http = false; load_rc = 0; scroll = newscroll; secpanel = false; status[0] = 0;
@@ -114,6 +155,12 @@ static void show_current(int newscroll) {
     else load_rc = web_fetch(real, &data, &len, mime, sizeof(mime));
     if (!data) { scpy(t->title, "Error", 28); load_rc = WEB_E_MEM; return; }
     if (vsrc) scpy(mime, "text/plain", 48);
+    if (!vsrc && load_rc == 0 && seq(mime, "application/json")) scpy(mime, "text/plain", 48);            // data pages are shown as plain text
+    else if (!vsrc && load_rc == 0 && is_download_mime(mime)) {
+        unsigned int plen2 = 0; unsigned char* pg = save_download(real, data, len, &plen2);
+        web_free(data); data = pg; len = plen2; scpy(mime, "text/html", 48);
+        if (!data) { scpy(t->title, "Out of memory", 28); load_rc = WEB_E_MEM; return; }
+    }
     page = html_load(url, data, len, mime);
     web_free(data);
     if (!page) { scpy(t->title, "Out of memory", 28); load_rc = WEB_E_MEM; return; }
@@ -535,4 +582,5 @@ static void b_close(GWin* w) {
     nvis = 0; started = false;
 }
 
-const GApp gapp_browser = { "Web", icon16_notes, PW, PH, b_init, b_draw, b_click, b_move, b_release, b_key, b_tick, b_close };
+static void b_resize(GWin*, int cw, int ch) { PW = cw; PH = ch; if (scroll < 0) scroll = 0; }       // the page is laid out again by the renderer on the next draw
+const GApp gapp_browser = { "Web", icon16_notes, 900, 600, b_init, b_draw, b_click, b_move, b_release, b_key, b_tick, b_close, b_resize };

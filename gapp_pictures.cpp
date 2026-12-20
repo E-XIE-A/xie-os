@@ -9,8 +9,7 @@
 #include "gfx_cfg.h"
 #endif
 
-#define PW 800
-#define PH 560
+static int PW = 800, PH = 560;                 // client size: changes when the window is maximised or resized
 #define BAR 34
 #ifdef UAPP_BUILD
 // ring 3: the picture and the file live on the app's own heap (the app has an 8 MB box), so the biggest picture is smaller
@@ -206,4 +205,5 @@ static void pv_init(GWin* w) {
 }
 static bool pv_tick(GWin* w) { (void)w; if (req_on) { take_request(); return true; } return false; }
 
-const GApp gapp_pictures = { "Pictures", icon16_files, PW, PH, pv_init, pv_draw, pv_click, 0, 0, pv_key, pv_tick, 0 };
+static void pv_resize(GWin*, int cw, int ch) { PW = cw; PH = ch; }
+const GApp gapp_pictures = { "Pictures", icon16_files, 800, 560, pv_init, pv_draw, pv_click, 0, 0, pv_key, pv_tick, 0, pv_resize };

@@ -11,8 +11,7 @@
 extern volatile unsigned int ticks;
 
 // ---------- layout (all numbers are pixels, relative to the top-left of the client area) ----------
-#define CW 780
-#define CH 500
+static int CW = 780, CH = 500;                 // client size: changes when the window is maximised or resized
 #define NAV_H 36
 #define TOOL_Y 36
 #define TOOL_H 30
@@ -199,7 +198,12 @@ static void unique_name(unsigned int dir, const char* base, char* out) {        
 }
 static void do_new_folder() { prompt = 1; plen = 0; pbuf[0] = 0; }
 static void do_rename() { if (sel < 0) { say("Select something first"); return; } prompt = 2; scpy(pbuf, items[ord[sel]].name, 64); plen = slen(pbuf); }
-static void do_delete() { if (sel < 0) { say("Select something first"); return; } prompt = 3; }
+static bool in_trash() { return depth >= 1 && cmp_nocase(stk_n[0], "Trash") == 0; }       // are we looking inside /Trash?
+static void do_delete() {
+    if (sel < 0 && in_trash() && nitems > 0) { prompt = 4; return; }                      // nothing selected inside the Trash: offer to empty it
+    if (sel < 0) { say("Select something first"); return; }
+    prompt = 3;
+}
 static void do_copy(int mode) {
     if (sel < 0) { say("Select something first"); return; }
     clip = items[ord[sel]]; clip_mode = mode;
@@ -237,9 +241,23 @@ static void finish_prompt(bool yes) {
         after_change(ok ? "Renamed" : "Could not rename (name already used?)");
     } else if (p == 3 && sel >= 0) {
         FatEntry e = items[ord[sel]];
-        bool ok = fat_delete(&e);
         sel = -1;
-        after_change(ok ? "Deleted" : "Could not delete it");
+        if (in_trash()) { bool ok = fat_delete(&e); after_change(ok ? "Deleted for good" : "Could not delete it"); return; }
+        // anywhere else: move it into /Trash (made on first use) so it can be put back; a name that is taken there gets " - Copy" added
+        FatEntry t; unsigned int tdir; bool ok = true;
+        if (fat_resolve("/Trash", &t) && (t.attr & FAT_DIR)) tdir = t.cluster;
+        else ok = fat_mkdir(fat_root(), "Trash", &tdir);
+        if (ok) {
+            char nm[64]; unique_name(tdir, e.name, nm);
+            if (cmp_nocase(nm, e.name) != 0) { ok = fat_rename(&e, nm) && fat_find(cur_dir(), nm, &e); }
+            if (ok) ok = fat_move(&e, tdir);
+        }
+        after_change(ok ? "Moved to Trash (open Trash to get it back)" : "Could not move it to the Trash");
+    } else if (p == 4) {
+        int n = nitems, done = 0;
+        for (int i = n - 1; i >= 0; i--) { FatEntry e = items[i]; if (fat_delete(&e)) done++; }
+        sel = -1;
+        after_change(done == n ? "Trash emptied" : "Trash emptied (some items could not be deleted)");
     }
 }
 
@@ -276,8 +294,8 @@ static void button(int x, int y, int w, int h, const char* label, bool enabled) 
     gfx_rect(x, y, w, h, 0x8CA2BD);
     gfx_text(x + (w - gfx_text_width(label)) / 2, y + (h - 16) / 2, label, enabled ? 0x14202E : 0x8A94A0, -1);
 }
-static const char* places_name[5] = { "Computer", "Music", "Videos", "Pictures", "Documents" };
-static const char* places_path[5] = { "/", "/Music", "/Videos", "/Pictures", "/Documents" };
+static const char* places_name[7] = { "Computer", "Music", "Videos", "Pictures", "Documents", "Downloads", "Trash" };
+static const char* places_path[7] = { "/", "/Music", "/Videos", "/Pictures", "/Documents", "/Downloads", "/Trash" };
 static const int tb_x[6] = { 8, 108, 180, 244, 300, 340 };           // toolbar buttons: x of each
 static const int tb_w[6] = { 92, 64, 56, 48, 40, 56 };
 static const char* tb_label[6] = { "New folder", "Rename", "Delete", "Copy", "Cut", "Paste" };
@@ -308,13 +326,15 @@ static void ex_draw(GWin* w, int cx, int cy) {
         bool en = true;
         if (i == 1 || i == 2 || i == 3 || i == 4) en = sel >= 0;
         if (i == 5) en = clip_mode != 0;
-        button(cx + tb_x[i], cy + TOOL_Y + 3, tb_w[i], 24, tb_label[i], en);
+        const char* lb = tb_label[i];
+        if (i == 2 && sel < 0 && in_trash()) { lb = "Empty"; en = nitems > 0; }          // inside the Trash with nothing selected, Delete becomes "Empty"
+        button(cx + tb_x[i], cy + TOOL_Y + 3, tb_w[i], 24, lb, en);
     }
     // places pane
     gfx_gradient_v(cx, cy + BODY_Y, PLACES_W, CH - BODY_Y, 0xEAF0F8, 0xD6E1EF);
     gfx_vline(cx + PLACES_W - 1, cy + BODY_Y, CH - BODY_Y, 0xA9BBD2);
     gfx_text_bold(cx + 12, cy + BODY_Y + 8, "Places", 0x1F3A5F, -1);
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 7; i++) {
         int py = cy + BODY_Y + 32 + i * 26;
         bool here = false;
         if (i == 0) here = depth == 0;
@@ -384,9 +404,11 @@ static void ex_draw(GWin* w, int cx, int cy) {
         int py = cy + LIST_BOTTOM - 34;
         gfx_fill(cx + LIST_X, py, CW - LIST_X, 34, 0xFFF4C6);
         gfx_hline(cx + LIST_X, py, CW - LIST_X, 0xD0B25A);
-        if (prompt == 3) {
-            char q[96]; q[0] = 0; sapp(q, "Delete \"", 96); sapp(q, items[ord[sel]].name, 96); sapp(q, "\"?  Y = yes, N = no", 96);
-            if (items[ord[sel]].attr & FAT_DIR) { q[0] = 0; sapp(q, "Delete folder and all inside it?  Y = yes, N = no", 96); }
+        if (prompt == 4) {
+            gfx_text(cx + LIST_X + 12, py + 9, "Delete everything in the Trash for good?  Y = yes, N = no", 0x3A2A00, -1);
+        } else if (prompt == 3) {
+            char q[96]; q[0] = 0; sapp(q, in_trash() ? "Delete for good \"" : "Move to Trash \"", 96); sapp(q, items[ord[sel]].name, 96); sapp(q, "\"?  Y = yes, N = no", 96);
+            if (items[ord[sel]].attr & FAT_DIR) { q[0] = 0; sapp(q, in_trash() ? "Delete folder and all inside it for good?  Y = yes, N = no" : "Move folder and all inside it to Trash?  Y = yes, N = no", 96); }
             gfx_text(cx + LIST_X + 12, py + 9, q, 0x3A2A00, -1);
         } else {
             gfx_text(cx + LIST_X + 12, py + 9, prompt == 1 ? "New folder name:" : "New name:", 0x3A2A00, -1);
@@ -419,7 +441,7 @@ static int row_at(int x, int y) {                                   // list row 
 static int place_at(int x, int y) {
     if (x >= PLACES_W || y < BODY_Y + 29) return -1;
     int i = (y - (BODY_Y + 29)) / 26;
-    return (i >= 0 && i < 5) ? i : -1;
+    return (i >= 0 && i < 7) ? i : -1;
 }
 
 static bool ex_click(GWin* w, int x, int y) {
@@ -489,7 +511,7 @@ static bool ex_key(GWin* w, int key) {
     (void)w;
     if (!fat_ok()) return false;
     msg[0] = 0;
-    if (prompt == 3) {
+    if (prompt == 3 || prompt == 4) {
         if (key == 'y' || key == 'Y' || key == 13 || key == '\n') finish_prompt(true);
         else if (key == 'n' || key == 'N' || key == 27) finish_prompt(false);
         return true;
@@ -524,6 +546,7 @@ static void ex_init(GWin* w) {
     if (fat_ok()) { reload(); refresh_space(); }
 }
 
+static void ex_resize(GWin*, int cw, int ch) { CW = cw; CH = ch; if (scroll > 0 && scroll + VIS > nitems) { scroll = nitems - VIS; if (scroll < 0) scroll = 0; } }
 const GApp gapp_explorer = {
-    "Files", icon16_files, CW, CH, ex_init, ex_draw, ex_click, ex_move, ex_release, ex_key, 0, 0
+    "Files", icon16_files, 780, 500, ex_init, ex_draw, ex_click, ex_move, ex_release, ex_key, 0, 0, ex_resize
 };

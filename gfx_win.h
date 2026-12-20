@@ -13,6 +13,7 @@ enum { GA_CALC = 0, GA_SYSINFO = 1, GA_PAINT = 2, GA_MINES = 3,
 struct GWin;
 struct VIcon;
 const VIcon* gwin_icon(int app);
+void gwin_cycle();                 // Alt+Tab: raise the next window in the taskbar order (restores it if minimised)
 const char* gwin_title(int app);   // window title of an app   // the glossy Vista icon of an app (gfx_win.cpp)
 struct GApp {
     const char* title;
@@ -26,6 +27,7 @@ struct GApp {
     bool (*key)(GWin*, int key);                         // key codes exactly as read_key() returns (ASCII, 1=?,2=?.. arrows: see kernel.cpp), return true if consumed/redraw
     bool (*tick)(GWin*);                                 // once per second for every open window; return true if redraw needed
     void (*close)(GWin*);                                // when closed (may be 0)
+    void (*resize)(GWin*, int cw, int ch);               // the window's client area changed size (only apps listed as resizable get this; may be 0)
 };
 
 struct GWin {
@@ -33,6 +35,9 @@ struct GWin {
     int app;           // GA_*
     int x, y, w, h;    // outer rect on screen (frame included)
     int s[16];         // scratch ints for the app
+    int cw, ch;        // client size right now (starts as GApp.cw/ch; changes when the window is maximised or resized)
+    bool maxed;        // maximised?
+    int rx, ry, rw, rh;// where it goes back to when un-maximised (outer rectangle)
 };
 
 // Provided by the apps (each in its own gapp_*.cpp):

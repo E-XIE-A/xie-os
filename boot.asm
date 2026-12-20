@@ -164,9 +164,9 @@ vbe_next:
     and ax, 0x0081                    ; bit 0 = mode supported, bit 7 = linear framebuffer
     cmp ax, 0x0081
     jne vbe_next
-    cmp word [0x5212], 1024
+    cmp word [0x5212], 1440
     jne vbe_next
-    cmp word [0x5214], 768
+    cmp word [0x5214], 900
     jne vbe_next
     cmp byte [0x5219], 32
     jne vbe_next
