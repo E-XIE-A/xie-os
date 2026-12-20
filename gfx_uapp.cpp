@@ -302,9 +302,11 @@ extern "C" void uapp_syscall(unsigned int* regs) {
             if (ok && n >= 1 && n <= 15) { scopy_n(g_cfg.assist_name, nm, 16); cfg_save(); regs[7] = 0; }
         } else if (op == UASY_SET_VOL) { if ((int)a1 >= 0 && (int)a1 <= 15) { audio_set_volume((int)a1); g_cfg.volume = (int)a1; cfg_save(); regs[7] = 0; } }
         else if (op == UASY_SET_TZ) { if ((int)a1 >= -720 && (int)a1 <= 840) { g_cfg.tz_min = (int)a1; g_cfg.tz_dst = a2 ? 1 : 0; shell_set_timezone(g_cfg.tz_min, g_cfg.tz_dst); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
-        else if (op == UASY_SET_LOOK) { gfx_dark = a1 != 0; g_cfg.dark = gfx_dark ? 1 : 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all(); regs[7] = 0; }
+        else if (op == UASY_SET_LOOK) { regs[7] = 0; }          // the look is fixed: Dark Pro
+        else if (op == UASY_SET_LOOK + 1000) { gfx_dark = a1 != 0; g_cfg.dark = gfx_dark ? 1 : 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all(); regs[7] = 0; }
         else if (op == UASY_SET_MOUSE) { if ((int)a1 >= 0 && (int)a1 <= 2) { g_cfg.mouse = (int)a1; pointer_speed = (int)a1; apply_pointer_speed(); cfg_save(); regs[7] = 0; } }
-        else if (op == UASY_SET_WALL) { if ((int)a1 >= 0 && (int)a1 <= 5) { g_cfg.wp_preset = (int)a1; gfx_wallpaper_set_preset((int)a1); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
+        else if (op == UASY_SET_WALL) { regs[7] = 0; }          // the wallpaper is fixed too
+        else if (op == UASY_SET_WALL + 1000) { if ((int)a1 >= 0 && (int)a1 <= 5) { g_cfg.wp_preset = (int)a1; gfx_wallpaper_set_preset((int)a1); cfg_save(); gwin_damage_all(); regs[7] = 0; } }
         else if (op == UASY_SET_TIME) {
             if ((a1 & 3) || !in_box_ro(a1, 20)) uapp_crash("bad system buffer", regs[8], a1);
             const int* t = (const int*)phys(a1);
@@ -386,7 +388,7 @@ extern "C" void uapp_syscall(unsigned int* regs) {
     } else if (num == UAS_WALLPAPER) {
         unsigned int px = (unsigned int)MAIL->a0; int w = MAIL->a1, h = MAIL->a2, st = MAIL->a3;
         if (w < 1 || h < 1 || w > 4096 || h > 4096 || st < w || st > 4096 || (px & 3) || !in_box_ro(px, (unsigned int)st * (unsigned int)h * 4u)) uapp_crash("bad picture buffer", regs[8], px);
-        if (!path_ok(p)) regs[7] = (unsigned int)-1;
+        if (true || !path_ok(p)) regs[7] = (unsigned int)-1;      // the wallpaper is fixed: Pictures can not change it
         else {
             gfx_wallpaper_from_pixels((const unsigned int*)phys(px), w, h, st);
             g_cfg.wp_preset = 6; scopy_n(g_cfg.wp_path, p, 128); cfg_save(); gwin_damage_all();

@@ -186,7 +186,10 @@ struct IDTPointer {
 #endif
 } __attribute__((packed));
 
-IDTEntry idt[256];
+// the IDT and GDT each get a whole 4 KB page to themselves, so they can be made read-only after boot (see lock_tables)
+struct alignas(4096) IdtBox { IDTEntry e[256]; };
+IdtBox g_idt_box;
+#define idt g_idt_box.e
 IDTPointer idt_pointer;
 
 volatile unsigned char key_buffer[64];
@@ -1812,7 +1815,10 @@ struct Tss {                             // the 64-bit Task State Segment (104 b
     unsigned long long rsp2, reserved1, ist[7], reserved2;
     unsigned short reserved3, iomap;
 } __attribute__((packed));
-GdtEntry g_gdt[7];                       // 0 null, 1 kernel code, 2 kernel data, 3 user code, 4 user data, 5+6 TSS (16 bytes in long mode)
+struct alignas(4096) GdtBox { GdtEntry e[7]; };
+GdtBox g_gdt_box;
+#define g_gdt g_gdt_box.e
+// (GDT)                                  // 0 null, 1 kernel code, 2 kernel data, 3 user code, 4 user data, 5+6 TSS (16 bytes in long mode)
 #else
 struct Tss {                             // Task State Segment: the CPU only uses esp0/ss0 (and iomap) for us
     unsigned int link, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
@@ -1821,7 +1827,9 @@ struct Tss {                             // Task State Segment: the CPU only use
     unsigned short trap, iomap;
 } __attribute__((packed));
 
-GdtEntry g_gdt[6];
+struct alignas(4096) GdtBox { GdtEntry e[6]; };
+GdtBox g_gdt_box;
+#define g_gdt g_gdt_box.e
 #endif
 GdtPointer g_gdt_ptr;
 extern "C" Tss g_tss;
@@ -1956,6 +1964,22 @@ static void enable_smep() {
     g_smep_on = 1;
 }
 
+// SMAP: the kernel may not even READ or WRITE a page marked "user" (app memory) by accident. Needs CPUID.7:EBX bit 20.
+int g_smap_on = 0;
+static void enable_smap() {
+    unsigned int a, b, c, d;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    if (a < 7 || !g_nx_on) return;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    if (!(b & (1u << 20))) return;
+    __UINTPTR_TYPE__ cr4;
+    asm volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (__UINTPTR_TYPE__)1 << 21;
+    asm volatile ("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    asm volatile ("clac" : : : "cc");                      // AC flag clear: SMAP is in force
+    g_smap_on = 1;
+}
+
 // Does the CPU have PAE (64-bit page table entries) and NX (the "no execute" bit)?
 static bool cpu_has_pae_nx() {
     unsigned int a, b, c, d;
@@ -1974,6 +1998,21 @@ static bool cpu_has_pae_nx() {
 static void pae_put(unsigned int* table, unsigned int index, unsigned int lo, unsigned int hi) {
     table[index * 2] = lo;
     table[index * 2 + 1] = hi;
+}
+
+bool g_ro_on = false;
+// After boot the interrupt table and the segment table never change again. This makes their pages read-only, so a bug
+// (or an attacker who can write somewhere in the kernel) can no longer redirect an interrupt or edit a segment.
+static void lock_tables() {
+    if (!g_nx_on) return;                                  // the page tables only exist when the CPU has PAE + NX
+    unsigned int* ta = (unsigned int*)PAE_PT_A;            // 0-2 MB: the kernel's data (and so the two tables) lives here
+    unsigned int pages[2] = { (unsigned int)(__UINTPTR_TYPE__)&g_idt_box, (unsigned int)(__UINTPTR_TYPE__)&g_gdt_box };
+    for (int k = 0; k < 2; k++) {
+        if (pages[k] < 0x1000u || pages[k] >= 0x200000u || (pages[k] & 0xFFFu)) return;   // not where we expect: leave everything writable
+    }
+    for (int k = 0; k < 2; k++) pae_put(ta, pages[k] >> 12, pages[k] | 0x01, PAE_NX);     // present, NOT writable, not executable
+    __UINTPTR_TYPE__ cr3; asm volatile ("mov %%cr3, %0" : "=r"(cr3)); asm volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    g_ro_on = true;
 }
 
 // The first GB: entries 0 and 1 point to 4 KB page tables (low memory and the kernel), the rest are plain 2 MB pages.
@@ -2140,16 +2179,17 @@ __attribute__((no_stack_protector)) static void seed_canary() {
 }
 
 void init_security() {
+    // (the access byte's lowest bit, "accessed", is set from the start: the CPU would otherwise try to write it into the GDT, which is read-only after boot)
     // the GDT: 0 null, 1 kernel code (ring 0), 2 kernel data, 3 user code (ring 3), 4 user data, 5 TSS
     gdt_set(0, 0, 0, 0, 0);
 #ifdef __x86_64__
-    gdt_set(1, 0, 0xFFFFF, 0x9A, 0xAF);                  // 64-bit kernel code: the "L" flag (0x20) is set, "D" is clear
+    gdt_set(1, 0, 0xFFFFF, 0x9B, 0xAF);                  // 64-bit kernel code: the "L" flag (0x20) is set, "D" is clear
 #else
-    gdt_set(1, 0, 0xFFFFF, 0x9A, 0xCF);
+    gdt_set(1, 0, 0xFFFFF, 0x9B, 0xCF);
 #endif
-    gdt_set(2, 0, 0xFFFFF, 0x92, 0xCF);
-    gdt_set(3, 0, 0xFFFFF, 0xFA, 0xCF);
-    gdt_set(4, 0, 0xFFFFF, 0xF2, 0xCF);
+    gdt_set(2, 0, 0xFFFFF, 0x93, 0xCF);
+    gdt_set(3, 0, 0xFFFFF, 0xFB, 0xCF);
+    gdt_set(4, 0, 0xFFFFF, 0xF3, 0xCF);
     unsigned char* t = (unsigned char*)&g_tss;
     for (unsigned int i = 0; i < sizeof(Tss); i++) {
         t[i] = 0;
@@ -2267,7 +2307,16 @@ static bool user_range_ok(unsigned int p, unsigned int len) {
 }
 
 // int 0x80: regs[7] = eax = system call number (and the return value), regs[4] = ebx = argument
+// These two programs' system calls (terminal programs and the renderer) read the program's memory on purpose, after checking
+// the pointer: for the length of such a call SMAP is switched off for the kernel (AC flag), and always switched back on.
+extern "C" void smap_close() { if (g_smap_on) asm volatile ("clac" : : : "cc"); }
+static void syscall_handler_inner(unsigned int* regs);
 extern "C" void syscall_handler(unsigned int* regs) {
+    if (g_smap_on) asm volatile ("stac" : : : "cc");
+    syscall_handler_inner(regs);
+    smap_close();
+}
+static void syscall_handler_inner(unsigned int* regs) {
     if (g_sbx_active) { sbx_syscall(regs); return; }         // the renderer has its own (tiny) set of system calls
     unsigned int num = regs[7], arg = regs[4];
     if (num == 0) {                                      // exit(code)
@@ -2336,7 +2385,7 @@ void run_program(Terminal& term, const char* name) {
     g_prog_name = program_names[slot];
     g_user_shadow = (void*)text_buf;
     g_user_running = true;
-    enter_user(USER_BASE, USER_END - 16, g_cr3_u);                        // returns when the program exits or is killed
+    enter_user(USER_BASE, USER_END - 16, g_cr3_u); smap_close();                        // returns when the program exits or is killed
     g_user_running = false;
 }
 
@@ -3194,6 +3243,8 @@ void run_command(Terminal& term, const char* command) {
         term.print(" [on ] kernel stack canary (random each boot)\n");
         term.print(" [on ] paging: kernel code read-only, NULL page unmapped\n");
         term.print(g_nx_on ? " [on ] NX: data and stacks can not be run as code (PAE paging)\n" : " [off] NX: this CPU has no PAE/NX\n");
+        term.print(g_ro_on ? " [on ] Read-only tables: the interrupt table and segment table can not be changed after boot\n" : " [off] Read-only tables: not available on this CPU\n");
+        term.print(g_smap_on ? " [on ] SMAP: the kernel can not read or write app memory by accident\n" : " [off] SMAP: this CPU does not offer it\n");
         term.print(g_smep_on ? " [on ] SMEP: the kernel can not run code from app memory\n" : " [off] SMEP: this CPU does not offer it\n");
         term.print(" [on ] Terminal programs run in ring 3 (sandbox)\n");
         term.print(" [on ] encrypted files: lock / unlock\n");
@@ -5282,6 +5333,8 @@ extern "C" void kmain() {
     g_security.sandbox = 1; g_security.encryption = 1; g_security.login_gate = 1; g_security.note[0] = 0;
     { const char* nt = "Argon2id log-on, canary, read-only kernel"; int q = 0; while (nt[q] && q < 47) { g_security.note[q] = nt[q]; q++; } g_security.note[q] = 0; }
     paging_on();                      // from here on page 0 is unmapped and the kernel code is read-only
+    lock_tables();                    // the interrupt table and the segment table become read-only
+    enable_smap();                    // ... and may not touch app memory by accident either
     enable_smep();                    // the kernel itself may never run code that sits in a user page
     if (gfx_ok) {
         gfx_cursor_show(true);

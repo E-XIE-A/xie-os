@@ -20,6 +20,7 @@ const unsigned char* gfx_font_bits(unsigned char ch);
 extern "C" const unsigned char _binary_renderer_bin_start[];
 extern "C" const unsigned char _binary_renderer_bin_end[];
 
+extern "C" void smap_close();
 extern "C" unsigned int g_cr3_s;       // the sandbox page tables (kernel.cpp builds them)
 extern volatile bool g_uapp_running;   // gfx_uapp.cpp: a ring 3 APP (not the renderer) is running: it shares the hooks below
 extern "C" void uapp_syscall(unsigned int* regs);
@@ -134,6 +135,7 @@ static int sbx_call(unsigned int cmd) {
     g_sbx_cpu = 0;
     g_sbx_active = true;
     int rc = enter_user(SB_BASE, SB_STACK_TOP, g_cr3_s);
+    smap_close();                                           // a stopped renderer may have left SMAP switched off
     g_sbx_active = false;
     if (rc != 0) { g_alive = false; g_have_page = false; return -1; }                  // stopped (crash, rule broken, watchdog, canary)
     return m->ret;

@@ -233,3 +233,17 @@ Many real sites send a copy of a big root (USERTrust, COMODO ...) that is *cross
 
 ## SMEP (December 2026)
 On CPUs that offer it (CPUID.7:EBX bit 7) XIE sets CR4.SMEP right after paging is on: the kernel (ring 0) can no longer run code from a page marked "user", so a bug that makes the kernel jump into an app's memory is stopped by the CPU. The `security` command shows whether it is on. Works in both the 32-bit and the 64-bit kernel; tested in QEMU with `-cpu max` (boot, desktop, apps).
+
+## Read-only tables and SMAP (added Dec 20)
+
+**Read-only interrupt table and segment table.** The IDT (which tells the CPU where each interrupt goes) and the GDT
+(which describes the kernel and app segments) each sit in a 4 KB page of their own. Right after boot the kernel marks
+those two pages read-only. A bug or an attacker with a write somewhere in the kernel can no longer redirect an interrupt
+or edit a segment. The "accessed" bit of each descriptor is set from the start, because the CPU would otherwise try to
+write it into the GDT. `security` prints "Read-only tables".
+
+**SMAP.** CR4 bit 21 (CPUID.7:EBX bit 20). The kernel can not read or write a page marked "user" by accident. The
+only places that touch app memory on purpose are the system calls of terminal programs and of the renderer sandbox;
+they switch SMAP off for the length of the call (the AC flag, `stac`/`clac`) and `smap_close()` switches it on again,
+also when a program is stopped in the middle of a call. All GUI app system calls reach the app through the kernel's own
+mapping and run with SMAP on. Needs a CPU with SMAP (QEMU: `-cpu max`).

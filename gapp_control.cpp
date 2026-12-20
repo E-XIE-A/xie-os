@@ -94,20 +94,10 @@ static void ct_draw(GWin* w, int cx, int cy) {
     int px = cx + SIDE;
     gfx_text_bold(px + 24, cy + 20, tab_name[tab], 0x1F3A5F, -1);
     if (tab == T_PERSON) {
-        gfx_text(px + 24, cy + 44, "Choose a wallpaper:", 0x405060, -1);
-        for (int i = 0; i < 6; i++) {
-            int x = cx + th_x(i), y = cy + th_y(i);
-            gfx_rect(x - 3, y - 3, TH_W + 6, TH_H + 6, g_cfg.wp_preset == i ? 0x2A7AD0 : 0xC4D0E0);
-            if (g_cfg.wp_preset == i) gfx_rect(x - 2, y - 2, TH_W + 4, TH_H + 4, 0x2A7AD0);
-            gfx_gradient_v(x, y, TH_W, TH_H, prev_top[i], prev_bot[i]);
-            gfx_text(x + (TH_W - slen(prev_name[i]) * 8) / 2, y + TH_H + 6, prev_name[i], 0x14202E, -1);
-        }
-        gfx_text(px + 24, cy + 340, "Want your own picture? Open it in Pictures and", 0x405060, -1);
-        gfx_text(px + 24, cy + 358, "press the Wallpaper button.", 0x405060, -1);
-        if (g_cfg.wp_preset == 6) gfx_text(px + 24, cy + 384, g_cfg.wp_path, 0x1F5FA0, -1);
-        gfx_text(px + 24, cy + 410, "Look:", 0x2A3A4C, -1);
-        button(px + 80, cy + 402, 110, 28, "Dark Pro", g_cfg.dark != 0);
-        button(px + 200, cy + 402, 110, 28, "Aero", g_cfg.dark == 0);
+        gfx_text(px + 24, cy + 52, "XIE Dark Pro", 0x14202E, -1);
+        gfx_text(px + 24, cy + 80, "Near-black windows, silver accent.", 0x405060, -1);
+        gfx_text(px + 24, cy + 98, "The look of XIE is fixed: it can not", 0x405060, -1);
+        gfx_text(px + 24, cy + 116, "be changed, on purpose.", 0x405060, -1);
     } else if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int y = cy + 64 + i * 44;
@@ -178,10 +168,6 @@ static bool ct_click(GWin* w, int x, int y) {
     if (x < SIDE) { int i = (y - 16) / 36; if (y >= 16 && i >= 0 && i < T_COUNT) { tab = i; if (tab == T_TIME) load_time(); } return true; }
     int px = SIDE;
     if (tab == T_PERSON) {
-        for (int i = 0; i < 6; i++) if (x >= th_x(i) && x < th_x(i) + TH_W && y >= th_y(i) && y < th_y(i) + TH_H) {
-            set_wall(i);
-        }
-        if (y >= 402 && y < 430) { if (x >= px + 80 && x < px + 190) set_look(1); else if (x >= px + 200 && x < px + 310) set_look(0); }
     } else if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int by = 64 + i * 44;

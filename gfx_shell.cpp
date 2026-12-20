@@ -588,9 +588,10 @@ static void dk_glyph(int k, int cx, int cy, unsigned int col) {      // quiet fl
 #define ACT_CLOSE_FRONT 300
 #define ACT_LOOK_AERO   301
 #define ACT_NEXT_WALL   302
+#define ACT_REFRESH     303
 struct DdItem { const char* label; int action; };
 static const DdItem dd_file[] = { { "New note", 100 + GA_NOTEPAD }, { "Open Files", 100 + GA_EXPLORER }, { "Close window", ACT_CLOSE_FRONT }, { 0, 0 } };
-static const DdItem dd_view[] = { { "Next wallpaper", ACT_NEXT_WALL }, { "Aero look", ACT_LOOK_AERO }, { 0, 0 } };
+static const DdItem dd_view[] = { { "Refresh screen", ACT_REFRESH }, { 0, 0 } };
 static const DdItem dd_tools[] = { { "Terminal", 100 + GA_TERMINAL }, { "Assistant", 100 + GA_ASSIST }, { "Task Manager", 100 + GA_TASKMGR }, { "Settings", 100 + GA_CONTROL }, { 0, 0 } };
 static const DdItem* const dd_list[3] = { dd_file, dd_view, dd_tools };
 static const char* const dd_name[3] = { "File", "View", "Tools" };
@@ -771,6 +772,8 @@ static void do_action(Terminal& term, int a) {
         gwin_open(a - 100);
     } else if (a == ACT_CLOSE_FRONT) {
         for (int i = 0, n = gwin_count(); i < n; i++) if (gwin_is_front(i)) { gwin_close(gwin_app_at(i)); break; }
+    } else if (a == ACT_REFRESH) {
+        gwin_damage_all();
     } else if (a == ACT_LOOK_AERO) {
         gfx_dark = false; g_cfg.dark = 0; if (g_cfg.wp_preset != 6) gfx_wallpaper_set_preset(g_cfg.wp_preset); cfg_save(); gwin_damage_all();
     } else if (a == ACT_NEXT_WALL) {

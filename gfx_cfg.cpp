@@ -48,6 +48,7 @@ void cfg_init() {
     if (g_cfg.volume < 0 || g_cfg.volume > 15) g_cfg.volume = 12;
     if (g_cfg.mouse < 0 || g_cfg.mouse > 2) g_cfg.mouse = 1;
     if (g_cfg.wp_preset < 0 || g_cfg.wp_preset > 6) g_cfg.wp_preset = 0;
+    g_cfg.wp_preset = 0; g_cfg.dark = 1; g_cfg.wp_path[0] = 0;     // the look of XIE is fixed: Dark Pro, its own wallpaper (old saved choices are ignored)
     if (g_cfg.tz_min < -720 || g_cfg.tz_min > 840) { g_cfg.tz_min = 0; g_cfg.tz_dst = 0; }
     gfx_dark = g_cfg.dark != 0;
     shell_set_timezone(g_cfg.tz_min, g_cfg.tz_dst);
