@@ -1,0 +1,15 @@
+<html><head><title>Images</title><link rel="stylesheet" href="style.css"></head><body>
+<h1>Images</h1>
+<p>BMP (24 bit) 160x100:</p>
+<p><img src="img/gradient.bmp" alt="A colour gradient"></p>
+<p>JPEG 240x150, shown at width 120:</p>
+<p><img src="img/rings.jpg" width="120" alt="Rings"></p>
+<p>The same picture twice in a line (loaded once): <img src="img/rings.jpg" width="60"> <img src="img/rings.jpg" width="60"></p>
+<p>A picture that does not exist: <img src="img/missing.jpg" alt="missing picture"></p>
+<p>A picture from another site is never loaded: <img src="https://example.com/x.jpg" alt="third-party picture"></p>
+<p>A data: picture is refused: <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="data picture"></p>
+<p>Too big (2000x1500 JPEG is over the one million pixel limit): <img src="img/huge.jpg" alt="huge picture"></p>
+<p>A picture as a link: <a href="index.html"><img src="img/gradient.bmp" alt="gradient"></a></p>
+<p>Open a picture directly: <a href="img/rings.jpg">rings.jpg</a></p>
+<p><a href="index.html">Back</a></p>
+</body></html>

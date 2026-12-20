@@ -1,0 +1,26 @@
+<html><head><title>Tables</title><link rel="stylesheet" href="style.css"></head><body>
+<h1>Tables</h1>
+<h3>Border and header cells</h3>
+<table border="1">
+<tr><th>Name</th><th>Kind</th><th>Size</th></tr>
+<tr><td>kernel.bin</td><td>system</td><td>365 KB</td></tr>
+<tr><td>Welcome to XIE.txt</td><td>text</td><td>1 KB</td></tr>
+<tr><td>Night Lake.bmp</td><td>picture</td><td>1.5 MB</td></tr>
+</table>
+<h3>Column span and no border</h3>
+<table>
+<tr><td colspan="2" style="background-color:#dce8f8"><b>This cell spans two columns</b></td></tr>
+<tr><td>Left</td><td>Right</td></tr>
+</table>
+<h3>Full width table with styles</h3>
+<table width="100%" style="border: 1px solid #667799">
+<thead><tr><th style="background-color:#cfe0f5">One</th><th style="background-color:#cfe0f5">Two</th><th style="background-color:#cfe0f5">Three</th></tr></thead>
+<tbody>
+<tr><td>A longer cell with text that has to wrap inside its column because the column is narrow</td><td>b</td><td>c</td></tr>
+<tr><td>d</td><td><a href="index.html">a link in a cell</a></td><td><ul><li>list<li>in cell</ul></td></tr>
+</tbody>
+</table>
+<h3>Nested table</h3>
+<table border="1"><tr><td>outer<table border="1"><tr><td>inner 1</td><td>inner 2</td></tr></table></td><td>outer 2</td></tr></table>
+<p><a href="index.html">Back</a></p>
+</body></html>

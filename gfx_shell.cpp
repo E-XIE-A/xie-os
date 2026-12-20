@@ -1,0 +1,713 @@
+// gfx_shell.cpp : the pixel desktop: wallpaper, icons, taskbar, Start menu and the main event loop.
+#include "gfx.h"
+#include "gfx_task.h"
+#include "gfx_win.h"
+#include "gfx_audio.h"
+#include "gfx_fat.h"
+#include "gfx_assets.h"
+#include "gfx_shell.h"
+#include "gfx_assist.h"
+void r3_assist_bg();                                     // gapp_r3_apps.cpp: once a second, keeps the Assistant's reminders running
+#include "gfx_net.h"
+#include "gfx_vista.h"
+
+// ---- things that live in kernel.cpp / gfx_dlg.cpp ----
+extern volatile unsigned int ticks;
+extern volatile int mouse_x, mouse_y;
+extern volatile bool mouse_prev_left;
+extern volatile bool mouse_listening;
+extern volatile bool wake_on_second;
+extern bool mouse_present;
+extern char os_name[16];
+char read_key();
+void open_app(Terminal& term, int app);
+void reboot_now();
+void power_off();
+int  gdlg_shutdown(int initial);
+void gdlg_restart_screen();
+void gdlg_shutdown_screen();
+
+// ---- port I/O ----
+static inline unsigned char sh_inb(unsigned short port) {
+    unsigned char v;
+    asm volatile ("inb %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static inline void sh_outb(unsigned short port, unsigned char v) {
+    asm volatile ("outb %0, %1" : : "a"(v), "Nd"(port));
+}
+
+// ---- layout constants ----
+#define TB_Y      (GFX_HT - 40)
+#define TB_H      40
+#define ORB_UP    16            // the Start orb sticks out above the taskbar
+#define ICON_COUNT 19
+#define CELL_W    96
+#define CELL_H    92
+#define CELL_HIT  78
+
+// Action codes: 0..5 = text app number, 100+GA_* = pixel window, 200 restart, 201 shut down
+#define ACT_RESTART  200
+#define ACT_SHUTDOWN 201
+
+static const char* const icon_label[ICON_COUNT] = {
+    "Computer", "Notepad", "Files", "Calculator", "Terminal", "Snake", "Settings", "Paint", "Minesweeper", "Media Player",
+    "Pictures", "Clock", "Task Manager", "Code", "Photo Lab", "Video Editor", "Web", "Assistant", "Beats"
+};
+static const int icon_action[ICON_COUNT] = {
+    100 + GA_SYSINFO, 100 + GA_NOTEPAD, 100 + GA_EXPLORER, 100 + GA_CALC, 100 + GA_TERMINAL, 100 + GA_SNAKE, 100 + GA_CONTROL, 100 + GA_PAINT, 100 + GA_MINES, 100 + GA_MEDIA,
+    100 + GA_PICTURES, 100 + GA_CLOCK, 100 + GA_TASKMGR, 100 + GA_CODE, 100 + GA_IMAGE, 100 + GA_VIDEO, 100 + GA_BROWSER, 100 + GA_ASSIST, 100 + GA_BEATS
+};
+static const VIcon* icon_vicon(int i) {
+    switch (i) {
+    case 0: return &vicon_computer;
+    case 1: return &vicon_notes;
+    case 2: return &vicon_files;
+    case 3: return &vicon_calc;
+    case 4: return &vicon_terminal;
+    case 5: return &vicon_snake;
+    case 6: return &vicon_settings;
+    case 7: return &vicon_paint;
+    case 9: return &vicon_media;
+    case 10: return &vicon_pictures;
+    case 11: return &vicon_clock;
+    case 12: return &vicon_taskmgr;
+    case 13: return &vicon_notes;
+    case 14: return &vicon_paint;
+    case 15: return &vicon_media;
+    case 16: return &vicon_computer;
+    case 17: return &vicon_help;
+    case 18: return &vicon_media;
+    default: return &vicon_mines;
+    }
+}
+static int icon_x(int i) { return 6 + (i / 5) * CELL_W; }
+static int icon_y(int i) { return 8 + (i % 5) * CELL_H; }
+
+// ---- start menu table ----
+#define MENU_N 25
+static const char* const menu_label[MENU_N] = {
+    "Notepad", "Files", "Pictures", "Media Player", "Calculator", "Clock", "Terminal", "Paint", "Snake", "Minesweeper", 0,
+    "Code", "Photo Lab", "Video Editor", "Web Browser", "Assistant", "Beats", 0,
+    "Settings", "Task Manager", "Help", 0, "System Info", "Restart...", "Shut Down..."
+};
+static const int menu_action[MENU_N] = {
+    100 + GA_NOTEPAD, 100 + GA_EXPLORER, 100 + GA_PICTURES, 100 + GA_MEDIA, 100 + GA_CALC, 100 + GA_CLOCK, 100 + GA_TERMINAL, 100 + GA_PAINT, 100 + GA_SNAKE, 100 + GA_MINES, -1,
+    100 + GA_CODE, 100 + GA_IMAGE, 100 + GA_VIDEO, 100 + GA_BROWSER, 100 + GA_ASSIST, 100 + GA_BEATS, -1,
+    100 + GA_CONTROL, 100 + GA_TASKMGR, 100 + GA_HELP, -1, 100 + GA_SYSINFO, ACT_RESTART, ACT_SHUTDOWN
+};
+static const VIcon* menu_vicon(int i) {       // 0 = no picture (Restart / Shut Down draw their own glyph)
+    switch (i) {
+    case 0: return &vicon_notes;
+    case 1: return &vicon_files;
+    case 2: return &vicon_pictures;
+    case 3: return &vicon_media;
+    case 4: return &vicon_calc;
+    case 5: return &vicon_clock;
+    case 6: return &vicon_terminal;
+    case 7: return &vicon_paint;
+    case 8: return &vicon_snake;
+    case 9: return &vicon_mines;
+    case 11: return &vicon_notes;
+    case 12: return &vicon_paint;
+    case 13: return &vicon_media;
+    case 14: return &vicon_computer;
+    case 15: return &vicon_help;
+    case 16: return &vicon_media;
+    case 18: return &vicon_settings;
+    case 19: return &vicon_taskmgr;
+    case 20: return &vicon_help;
+    case 22: return &vicon_computer;
+    default: return 0;
+    }
+}
+#define MX 6
+#define MW 250
+#define MENU_ITEM_H 30
+#define MENU_SEP_H  10
+#define BANNER_W 0
+
+static int menu_height() {
+    int h = 14 + 44;       // 14 px padding + 44 px header strip ("XIE" and the dino)
+    for (int i = 0; i < MENU_N; i++) h += menu_label[i] ? MENU_ITEM_H : MENU_SEP_H;
+    return h;
+}
+static int menu_top() { return TB_Y - 6 - menu_height(); }
+// y of entry i
+static int menu_entry_y(int i) {
+    int y = menu_top() + 7 + 44;
+    for (int k = 0; k < i; k++) y += menu_label[k] ? MENU_ITEM_H : MENU_SEP_H;
+    return y;
+}
+// entry under point, or -1 (separators and outside give -1)
+static int menu_hit(int x, int y) {
+    if (x < MX + 6 || x >= MX + MW - 6) return -1;
+    for (int i = 0; i < MENU_N; i++) {
+        int ey = menu_entry_y(i);
+        int eh = menu_label[i] ? MENU_ITEM_H : MENU_SEP_H;
+        if (y >= ey && y < ey + eh) return menu_label[i] ? i : -1;
+    }
+    return -1;
+}
+static bool in_menu(int x, int y) {
+    return x >= MX && x < MX + MW && y >= menu_top() && y < TB_Y - 6;
+}
+
+// ---- state ----
+static int g_sel = 0;              // selected desktop icon
+static int g_hov_icon = -1, g_hov_tb = -1;   // icon / taskbar button under the mouse
+static bool g_hov_orb = false;
+static bool g_menu = false;
+static int g_msel = 0;             // highlighted menu entry
+static int g_clock_h = 12, g_clock_m = 0;
+static bool g_clock_pm = false;
+static int g_date_m = 1, g_date_d = 1, g_date_y = 2026;
+
+// ---- CMOS clock ----
+static unsigned char cmos_read(unsigned char reg) {
+    sh_outb(0x70, reg);
+    return sh_inb(0x71);
+}
+static void update_clock() {
+    int guard = 0;
+    while ((cmos_read(0x0A) & 0x80) && guard < 100000) guard++;
+    unsigned char b = cmos_read(0x0B);
+    int h = cmos_read(4);
+    int m = cmos_read(2);
+    bool h24 = (b & 2) != 0;
+    bool pmflag = false;
+    if (!h24) { pmflag = (h & 0x80) != 0; h &= 0x7F; }
+    if (!(b & 4)) {                     // BCD -> binary
+        h = (h & 0x0F) + (h >> 4) * 10;
+        m = (m & 0x0F) + (m >> 4) * 10;
+    }
+    if (h24) {
+        pmflag = h >= 12;
+        h = h % 12;
+        if (h == 0) h = 12;
+    } else if (h == 0) {
+        h = 12;
+    }
+    g_clock_h = h; g_clock_m = m; g_clock_pm = pmflag;
+    int dd = cmos_read(7), mo = cmos_read(8), yy = cmos_read(9);
+    if (!(b & 4)) {
+        dd = (dd & 0x0F) + (dd >> 4) * 10;
+        mo = (mo & 0x0F) + (mo >> 4) * 10;
+        yy = (yy & 0x0F) + (yy >> 4) * 10;
+    }
+    g_date_d = dd; g_date_m = mo; g_date_y = 2000 + yy;
+}
+void shell_set_datetime(int y, int mo, int d, int h24, int mi) {     // writes the CMOS clock (Settings > Date and Time)
+    unsigned char b = cmos_read(0x0B);
+    bool bin = (b & 4) != 0, h24mode = (b & 2) != 0;
+    auto enc = [&](int v) -> unsigned char { return bin ? (unsigned char)v : (unsigned char)(((v / 10) << 4) | (v % 10)); };
+    unsigned char hv;
+    if (h24mode) hv = enc(h24);
+    else { int h12 = h24 % 12; if (h12 == 0) h12 = 12; hv = (unsigned char)(enc(h12) | (h24 >= 12 ? 0x80 : 0)); }
+    sh_outb(0x70, 0x0B); sh_outb(0x71, (unsigned char)(b | 0x80));        // stop the clock from updating while we write
+    sh_outb(0x70, 0x00); sh_outb(0x71, enc(0));
+    sh_outb(0x70, 0x02); sh_outb(0x71, enc(mi));
+    sh_outb(0x70, 0x04); sh_outb(0x71, hv);
+    sh_outb(0x70, 0x07); sh_outb(0x71, enc(d));
+    sh_outb(0x70, 0x08); sh_outb(0x71, enc(mo));
+    sh_outb(0x70, 0x09); sh_outb(0x71, enc(y % 100));
+    sh_outb(0x70, 0x0B); sh_outb(0x71, b);
+    update_clock();
+}
+void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* sec) {      // for the Clock app
+    update_clock();
+    *y = g_date_y; *mo = g_date_m; *d = g_date_d; *h24 = g_clock_h % 12 + (g_clock_pm ? 12 : 0); *mi = g_clock_m;
+    unsigned char b = cmos_read(0x0B), v = cmos_read(0);
+    if (!(b & 4)) v = (unsigned char)((v & 0x0F) + (v >> 4) * 10);
+    *sec = v;
+}
+void fat_stamp_now() {                 // gives new files the current date and time (used by gfx_fat.cpp)
+    update_clock();
+    int h = g_clock_h % 12 + (g_clock_pm ? 12 : 0);
+    fat_set_stamp((unsigned short)(((g_date_y - 1980) << 9) | (g_date_m << 5) | g_date_d), (unsigned short)((h << 11) | (g_clock_m << 5)));
+}
+static void date_string(char* out) {    // "12/15/2026", out needs 12 bytes
+    int n = 0;
+    if (g_date_m >= 10) out[n++] = '0' + g_date_m / 10;
+    out[n++] = '0' + g_date_m % 10;
+    out[n++] = '/';
+    if (g_date_d >= 10) out[n++] = '0' + g_date_d / 10;
+    out[n++] = '0' + g_date_d % 10;
+    out[n++] = '/';
+    out[n++] = '0' + (g_date_y / 1000) % 10;
+    out[n++] = '0' + (g_date_y / 100) % 10;
+    out[n++] = '0' + (g_date_y / 10) % 10;
+    out[n++] = '0' + g_date_y % 10;
+    out[n] = 0;
+}
+static void clock_string(char* out) {   // "h:mm AM", out needs 9 bytes
+    int n = 0;
+    if (g_clock_h >= 10) out[n++] = '0' + g_clock_h / 10;
+    out[n++] = '0' + g_clock_h % 10;
+    out[n++] = ':';
+    out[n++] = '0' + g_clock_m / 10;
+    out[n++] = '0' + g_clock_m % 10;
+    out[n++] = ' ';
+    out[n++] = g_clock_pm ? 'P' : 'A';
+    out[n++] = 'M';
+    out[n] = 0;
+}
+
+// ---- desktop ----
+static void draw_dotted(int x, int y, int w, int h) {
+    for (int i = 0; i < w; i += 2) { gfx_pixel(x + i, y, C_WHITE); gfx_pixel(x + i, y + h - 1, C_WHITE); }
+    for (int j = 0; j < h; j += 2) { gfx_pixel(x, y + j, C_WHITE); gfx_pixel(x + w - 1, y + j, C_WHITE); }
+}
+static int str_len(const char* s) { int n = 0; while (s[n]) n++; return n; }
+
+// Do two rectangles overlap?
+static bool rects_hit(int ax, int ay, int aw, int ah, int bx, int by, int bw, int bh) {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+
+// Draws the wallpaper and the icons. Everything is clipped to the base clip anyway; the test below just skips icons
+// that are completely outside the rectangle being repainted, which saves a lot of text drawing.
+static void draw_desktop() {
+    int rx, ry, rw, rh;
+    gfx_get_base_clip(&rx, &ry, &rw, &rh);
+    gfx_wallpaper_blit(0, 0, GFX_W, TB_Y + ORB_UP);
+    for (int i = 0; i < ICON_COUNT; i++) {
+        int cx = icon_x(i), cy = icon_y(i);
+        if (!rects_hit(cx - 4, cy, CELL_W + 8, CELL_H, rx, ry, rw, rh)) continue;
+        const char* lb = icon_label[i];
+        int w = gfx_text_width(lb);
+        int lx = cx + (CELL_W - w) / 2, ly = cy + 56;
+        if (i == g_hov_icon && i != g_sel) {                           // faint glass hover box
+            gfx_blend_gv(cx + 4, cy - 2, CELL_W - 8, 78, 0xCFE8FF, 0x9CC8F0, 55, 38, 4, 4);
+            gfx_blend(cx + 5, cy - 1, CELL_W - 10, 1, 0xFFFFFF, 90);
+        }
+        if (i == g_sel) {                                              // glass selection box around icon + label
+            gfx_blend_gv(cx + 4, cy - 2, CELL_W - 8, 78, 0xCFE8FF, 0x7FB8F0, 105, 75, 4, 4);
+            gfx_blend(cx + 5, cy - 1, CELL_W - 10, 1, 0xFFFFFF, 150);
+            gfx_blend(cx + 3, cy + 1, 1, 74, 0xDFF0FF, 140);
+            gfx_blend(cx + CELL_W - 4, cy + 1, 1, 74, 0xDFF0FF, 140);
+            gfx_blend(cx + 5, cy + 75, CELL_W - 10, 1, 0xDFF0FF, 140);
+        }
+        const VIcon* ic = icon_vicon(i);
+        gfx_icon(cx + (CELL_W - 48) / 2, cy + 3, ic->pal, ic->p48, 48, 48);
+        gfx_text_glow(lx, ly, lb, C_WHITE);
+    }
+}
+
+// ---- taskbar ----
+static const char* app_title(int a) {
+    switch (a) {
+    case GA_CALC: return gapp_calc.title;
+    case GA_SYSINFO: return gapp_sysinfo.title;
+    case GA_PAINT: return gapp_paint.title;
+    case GA_NOTES: return gapp_notes.title;
+    case GA_FILES: return gapp_files.title;
+    case GA_EXPLORER: return gapp_explorer.title;
+    case GA_NOTEPAD: return gapp_notepad.title;
+    case GA_PICTURES: return gapp_pictures.title;
+    case GA_CLOCK: return gapp_clock.title;
+    case GA_TASKMGR: return gapp_taskmgr.title;
+    case GA_CONTROL: return gapp_control.title;
+    case GA_HELP: return gapp_help.title;
+    case GA_CODE: return gapp_code.title;
+    case GA_IMAGE: return gapp_image.title;
+    case GA_VIDEO: return gapp_video.title;
+    case GA_BROWSER: return gapp_browser.title;
+    case GA_ASSIST: return gapp_assist.title;
+    case GA_BEATS: return gapp_beats.title;
+    case GA_TERMINAL: return gapp_terminal.title;
+    case GA_SNAKE: return gapp_snake.title;
+    case GA_SETTINGS: return gapp_settings.title;
+    case GA_MEDIA: return gapp_media.title;
+    default: return gapp_mines.title;
+    }
+}
+#define START_X 6
+#define START_W 56
+#define QL_X 82
+#define QL_STEP 26
+#define WB_X 172
+#define TRAY_W 176
+#define TRAY_X (GFX_W - TRAY_W - 14)
+
+
+static void tb_sep(int x) {
+    gfx_blend(x, TB_Y + 8, 1, 24, 0x000000, 110);
+    gfx_blend(x + 1, TB_Y + 8, 1, 24, 0xFFFFFF, 70);
+}
+// geometry of window button i (n buttons total)
+static void wbtn_geom(int i, int n, int* bx, int* bw) {
+    int avail = TRAY_X - 6 - WB_X;
+    int w = avail / (n > 0 ? n : 1) - 4;
+    if (w > 170) w = 170;
+    *bw = w;
+    *bx = WB_X + i * (w + 4);
+}
+static void tray_speaker(int x, int y) {
+    gfx_fill(x, y + 4, 3, 5, C_WHITE);
+    for (int k = 0; k < 5; k++) gfx_vline(x + 3 + k, y + 4 - k, 5 + 2 * k, C_WHITE);
+    for (int k = 0; k < 4; k++) { gfx_pixel(x + 10 + k / 2, y + 2 + k, 0xCFE8FF); gfx_pixel(x + 10 + k / 2, y + 11 - k, 0xCFE8FF); }
+    for (int k = 0; k < 6; k++) { gfx_pixel(x + 13 + k / 3, y + k, 0xCFE8FF); gfx_pixel(x + 13 + k / 3, y + 13 - k, 0xCFE8FF); }
+}
+static void tray_network(int x, int y) {
+    gfx_fill(x, y + 1, 9, 7, 0x9FE0FF); gfx_rect(x, y + 1, 9, 7, C_WHITE);
+    gfx_fill(x + 5, y + 6, 9, 7, 0x3A98F0); gfx_rect(x + 5, y + 6, 9, 7, C_WHITE);
+}
+static void tray_battery(int x, int y) {
+    gfx_rect(x, y + 3, 15, 8, C_WHITE); gfx_fill(x + 15, y + 5, 2, 4, C_WHITE);
+    gfx_fill(x + 2, y + 5, 10, 4, 0x70F070);
+}
+static void draw_taskbar() {
+    // glass bar
+    gfx_blend_gv(0, TB_Y, GFX_W, TB_H, 0x3C628F, 0x08141F, 205, 238, 0, 0);
+    gfx_blend(0, TB_Y + 1, GFX_W, TB_H / 2 - 1, 0xFFFFFF, 14);
+    gfx_blend(0, TB_Y, GFX_W, 1, 0xFFFFFF, 150);
+    gfx_blend(0, TB_Y + 1, GFX_W, 1, 0x000000, 70);
+    tb_sep(QL_X - 12);
+    const VIcon* ql[3] = { &vicon_notes, &vicon_files, &vicon_terminal };
+    for (int k = 0; k < 3; k++) gfx_icon(QL_X + k * QL_STEP, TB_Y + 12, ql[k]->pal, ql[k]->p16, 16, 16);
+    tb_sep(QL_X + 3 * QL_STEP - 4);
+    // window buttons
+    int n = gwin_count();
+    for (int i = 0; i < n; i++) {
+        int bx, bw;
+        wbtn_geom(i, n, &bx, &bw);
+        int a = gwin_app_at(i);
+        bool front = gwin_is_front(i);
+        int by = TB_Y + 5, bh = 31;
+        gfx_blend_gv(bx, by, bw, bh, front ? 0xB4D8FA : 0x9CC0E6, front ? 0x3C74B4 : 0x1C3A60, front ? 170 : 85, front ? 190 : 120, 4, 4);
+        gfx_blend(bx + 2, by + 1, bw - 4, bh / 2 - 1, 0xFFFFFF, front ? 28 : 14);
+        if (i == g_hov_tb) {                                                           // hover: lighter glass + blue glow underneath
+            gfx_blend_gv(bx, by, bw, bh, 0xDDEEFF, 0x6AAAE6, 70, 55, 4, 4);
+            gfx_blend(bx + 6, by + bh - 4, bw - 12, 3, 0x7FD8FF, 110);
+        } else if (front) gfx_blend(bx + 8, by + bh - 3, bw - 16, 2, 0x7FD8FF, 80);
+        gfx_blend(bx + 3, by, bw - 6, 1, 0xFFFFFF, front ? 190 : 120);                 // outline: light top / sides, dark bottom
+        gfx_blend(bx, by + 3, 1, bh - 6, 0xFFFFFF, front ? 150 : 90);
+        gfx_blend(bx + bw - 1, by + 3, 1, bh - 6, 0xFFFFFF, front ? 150 : 90);
+        gfx_blend(bx + 3, by + bh - 1, bw - 6, 1, 0x000000, 150);
+        const VIcon* ic = gwin_icon(a);
+        gfx_icon(bx + 9, by + 8, ic->pal, ic->p16, 16, 16);
+        char buf[24];
+        const char* t = gwin_title(a);
+        int maxc = (bw - 36) / 8;
+        if (maxc > 20) maxc = 20;
+        int k = 0;
+        while (t[k] && k < maxc) { buf[k] = t[k]; k++; }
+        buf[k] = 0;
+        gfx_text_glow(bx + 32, by + 7, buf, C_WHITE);
+    }
+    // tray: speaker, network, battery, clock + date, "show desktop" sliver
+    tray_speaker(TRAY_X + 6, TB_Y + 13);
+    tray_network(TRAY_X + 30, TB_Y + 13);
+    tray_battery(TRAY_X + 52, TB_Y + 13);
+    char cb[9];
+    clock_string(cb);
+    char db[12];
+    date_string(db);
+    int rx = TRAY_X + TRAY_W - 22;
+    gfx_text_glow(rx - gfx_text_width(cb), TB_Y + 4, cb, C_WHITE);
+    gfx_text_glow(rx - gfx_text_width(db), TB_Y + 20, db, 0xDCEBFA);
+    gfx_blend_gv(GFX_W - 14, TB_Y + 2, 12, TB_H - 4, 0xFFFFFF, 0xFFFFFF, 90, 20, 0, 0);
+    gfx_blend(GFX_W - 15, TB_Y + 2, 1, TB_H - 4, 0xFFFFFF, 120);
+    // the Start orb (drawn last, it sticks out above the bar)
+    if (g_hov_orb || g_menu) {                                                         // soft blue glow behind the orb
+        for (int r = 34; r >= 28; r -= 2) gfx_blend(START_X + 28 - r, TB_Y + 20 - r / 2 - 2, 2 * r, r + 8, 0x7FD8FF, 8);
+    }
+    gfx_icon(START_X, TB_Y - 8, vi_orb_pal, (g_menu || g_hov_orb) ? vi_orb_lit_px : vi_orb_px, 56, 56);
+}
+
+// ---- start menu ----
+static void power_glyph(int x, int y, bool restart) {       // 16x16 glass-style glyphs for Restart / Shut Down
+    for (int dy = -7; dy <= 7; dy++)
+        for (int dx = -7; dx <= 7; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 < 25 || d2 > 49) continue;
+            if (!restart && dy < 0 && dx > -3 && dx < 3) continue;           // gap at the top for the power bar
+            if (restart && dy < -1 && dx > 0 && dx < 5) continue;            // gap for the arrow head
+            gfx_pixel(x + 8 + dx, y + 8 + dy, C_WHITE);
+        }
+    if (!restart) gfx_fill(x + 7, y, 2, 8, C_WHITE);
+    else { gfx_fill(x + 8, y, 5, 2, C_WHITE); gfx_fill(x + 11, y, 2, 5, C_WHITE); }
+}
+static void draw_menu() {
+    int top = menu_top(), h = menu_height();
+    gfx_blend_gv(MX, top, MW, h, 0x2C5282, 0x0A1A30, 215, 238, 5, 5);
+    gfx_blend(MX + 3, top + 1, MW - 6, 40, 0xFFFFFF, 16);
+    gfx_blend(MX + 4, top, MW - 8, 1, 0xFFFFFF, 170);
+    gfx_blend(MX + 3, top + h - 1, MW - 6, 1, 0x000000, 160);
+    gfx_blend(MX, top + 3, 1, h - 6, 0xFFFFFF, 90);
+    gfx_blend(MX + MW - 1, top + 3, 1, h - 6, 0xFFFFFF, 90);
+    // header: dino + name
+    gfx_sprite_scaled(MX + 14, top + 8, logo_dino, 20, 16, 2);
+    gfx_text_glow(MX + 62, top + 15, os_name, C_WHITE);
+    gfx_blend(MX + 10, top + 50, MW - 20, 1, 0xFFFFFF, 60);
+    for (int i = 0; i < MENU_N; i++) {
+        int ey = menu_entry_y(i);
+        int ex = MX + 6;
+        int ew = MW - 12;
+        if (!menu_label[i]) {
+            gfx_blend(ex + 6, ey + 4, ew - 12, 1, 0x000000, 100);
+            gfx_blend(ex + 6, ey + 5, ew - 12, 1, 0xFFFFFF, 60);
+            continue;
+        }
+        bool hot = (i == g_msel);
+        if (hot) {
+            gfx_blend_gv(ex, ey + 1, ew, MENU_ITEM_H - 2, 0xC4E6FF, 0x4C9CE2, 175, 150, 4, 4);
+            gfx_blend(ex + 2, ey + 2, ew - 4, MENU_ITEM_H / 2 - 3, 0xFFFFFF, 34);
+            gfx_blend(ex + 3, ey + 1, ew - 6, 1, 0xFFFFFF, 200);
+            gfx_blend(ex + 3, ey + MENU_ITEM_H - 2, ew - 6, 1, 0xFFFFFF, 120);
+        }
+        const VIcon* ic = menu_vicon(i);
+        if (ic) gfx_icon(ex + 12, ey + 7, ic->pal, ic->p16, 16, 16);
+        else power_glyph(ex + 12, ey + 7, i == 22);
+        gfx_text_glow(ex + 40, ey + 7, menu_label[i], C_WHITE);
+    }
+}
+
+// Repaint ONLY the screen rectangle (x,y,w,h): everything is drawn back-to-front (wallpaper, icons, windows,
+// taskbar, Start menu) but the base clip makes every drawing call ignore pixels outside the rectangle.
+// Then only that rectangle is copied to the screen.
+static void paint_region(int x, int y, int w, int h) {
+    gfx_set_base_clip(x, y, w, h);
+    draw_desktop();
+    gwin_draw_all();
+    if (rects_hit(0, TB_Y - ORB_UP, GFX_W, TB_H + ORB_UP, x, y, w, h)) draw_taskbar();
+    if (g_menu && rects_hit(MX, menu_top(), MW, menu_height(), x, y, w, h)) draw_menu();
+    gfx_reset_base_clip();
+    gfx_flip_rect(x, y, w, h);
+}
+
+// Public: ask for the whole screen to be repainted at the next opportunity (simple, always correct).
+void request_full_repaint() { gwin_damage_all(); }
+
+static unsigned int g_last_paint = 0;       // tick of the last repaint (used to limit the repaint rate while dragging)
+
+// Repaint everything that is marked dirty. Returns true if something was painted.
+// force = false: do nothing if we painted less than 2 ticks (20 ms) ago (the caller retries on the next wake-up).
+static bool flush_paint(bool force) {
+    if (!gwin_has_damage()) return false;
+    if (!force && ticks - g_last_paint < 2) return false;
+    int rx[8], ry[8], rw[8], rh[8];
+    int n = 0;
+    long area = 0;
+    while (n < 8 && gwin_take_damage(&rx[n], &ry[n], &rw[n], &rh[n])) { area += (long)rw[n] * rh[n]; n++; }
+    int fx, fy, fw, fh;
+    while (gwin_take_damage(&fx, &fy, &fw, &fh)) {   // (cannot happen with the current list size, but stay safe)
+        area = (long)GFX_W * GFX_HT; n = 1; rx[0] = 0; ry[0] = 0; rw[0] = GFX_W; rh[0] = GFX_HT;
+    }
+    if (area * 10 > (long)GFX_W * GFX_HT * 6) {              // more than 60% of the screen: one full repaint is cheaper
+        n = 1; rx[0] = 0; ry[0] = 0; rw[0] = GFX_W; rh[0] = GFX_HT;
+    }
+    for (int i = 0; i < n; i++) paint_region(rx[i], ry[i], rw[i], rh[i]);
+    gfx_cursor_set(mouse_x, mouse_y);
+    g_last_paint = ticks;
+    return true;
+}
+static void refresh() {          // full repaint right now (used before text apps / dialogs take over the screen)
+    gwin_damage_all();
+    flush_paint(true);
+}
+
+// ---- small repaint helpers ----
+// (the selection box around a long label sticks out of the 90 px cell by 2 px on each side, so damage a wider area)
+static void damage_icon(int i) { gwin_damage_rect(icon_x(i) - 4, icon_y(i) - 3, CELL_W + 8, CELL_H + 3); }
+static void damage_menu() {      // the menu rectangle and the Start button (opening/closing the menu changes both)
+    gwin_damage_rect(MX, menu_top(), MW, menu_height());
+    gwin_damage_rect(0, TB_Y - ORB_UP, 80, TB_H + ORB_UP);
+}
+// Repaint just the menu entries a and b (highlight moved). The menu is opaque, so drawing it clipped to one entry is enough.
+static void menu_refresh_entry(int i) {
+    if (i < 0 || i >= MENU_N) return;
+    int ey = menu_entry_y(i);
+    int eh = menu_label[i] ? MENU_ITEM_H : MENU_SEP_H;
+    gwin_damage_rect(MX, ey, MW, eh);        // the menu is glass, so the entry is repainted together with what is behind it
+}
+static void menu_select(int it) {
+    if (it == g_msel) return;
+    int old = g_msel;
+    g_msel = it;
+    menu_refresh_entry(old);
+    menu_refresh_entry(it);
+}
+
+// ---- actions ----
+static void do_power(int mode) {
+    int r = gdlg_shutdown(mode);
+    if (r == 0) { gdlg_shutdown_screen(); power_off(); }
+    else if (r == 1) { gdlg_restart_screen(); reboot_now(); }
+}
+static void do_action(Terminal& term, int a) {
+    if (a < 0) return;
+    if (a < 100) {
+        open_app(term, a);
+    } else if (a < 200) {
+        gwin_open(a - 100);
+    } else if (a == ACT_RESTART) {
+        do_power(1);
+    } else if (a == ACT_SHUTDOWN) {
+        do_power(0);
+    }
+}
+static int icon_at(int x, int y) {
+    for (int i = 0; i < ICON_COUNT; i++) {
+        int cx = icon_x(i), cy = icon_y(i);
+        if (x >= cx && x < cx + CELL_W && y >= cy && y < cy + CELL_HIT) return i;
+    }
+    return -1;
+}
+static void menu_move(int dir) {
+    int i = g_msel;
+    for (int k = 0; k < MENU_N; k++) {
+        i = (i + dir + MENU_N) % MENU_N;
+        if (menu_label[i]) break;
+    }
+    menu_select(i);
+}
+
+// hover glow: desktop icons, taskbar window buttons, the Start orb
+static void update_hover(int mx, int my) {
+    int hi = -1, ht = -1;
+    bool ho = my >= TB_Y - 8 && (mx - (START_X + 28)) * (mx - (START_X + 28)) + (my - (TB_Y + 20)) * (my - (TB_Y + 20)) < 28 * 28;
+    if (!g_menu && !ho) {
+        if (my >= TB_Y) {
+            int n = gwin_count();
+            for (int i = 0; i < n; i++) { int bx, bw; wbtn_geom(i, n, &bx, &bw); if (mx >= bx && mx < bx + bw) { ht = i; break; } }
+        } else if (!gwin_hit(mx, my)) hi = icon_at(mx, my);
+    }
+    if (hi != g_hov_icon) { int o = g_hov_icon; g_hov_icon = hi; if (o >= 0) damage_icon(o); if (hi >= 0) damage_icon(hi); }
+    if (ht != g_hov_tb || ho != g_hov_orb) {
+        g_hov_tb = ht; g_hov_orb = ho;
+        gwin_damage_rect(0, TB_Y - ORB_UP, TRAY_X, TB_H + ORB_UP);
+    }
+}
+
+// ---- main loop ----
+// How it works now: every event handler only MARKS what changed (gwin_damage_rect / damage_icon / damage_menu ...).
+// flush_paint() then repaints just those rectangles. While a window is being dragged, repaints happen at most
+// every 2 ticks (20 ms); mouse moves that arrive in between are merged: the kernel only keeps ONE "mouse moved" flag
+// and the latest mouse_x/mouse_y, so a slow repaint never builds up a backlog of old positions.
+void gfx_shell_main(Terminal& term) {
+    unsigned int last_click_tick = 0;
+    unsigned int last_sec = 0;          // which second (ticks / 100) we last did the once-a-second work in
+    int last_click_icon = -1;
+    net_init();                         // network card (if any) + DHCP in the background; never blocks
+    if (!fat_ok()) fat_mount();         // the data drive (FAT32); if there is none the system still works without files
+    gfx_cursor_show(true);
+    gfx_wallpaper_make();
+    update_clock();
+    gwin_damage_all();
+    flush_paint(true);
+    while (true) {
+        mouse_listening = true;
+        wake_on_second = true;
+        // normally wake once a second (or faster when a text app needs it); if a repaint is waiting for its 2-tick
+        // delay, wake after one tick to do it
+        wake_every_ticks = gwin_has_damage() ? 1 : ((textwin_fast() || audio_playing()) ? 5 : (net_present() ? 20 : 100));   // 5 wake-ups/s keep the network card serviced
+        char c = read_key();
+        wake_on_second = false;
+        mouse_listening = false;
+        audio_pump();                   // keep the sound card's buffer full (does nothing when no music plays)
+        net_poll();                     // handle network packets + timers (does nothing without a card)
+        media_fast();                   // visualizer / seek bar animation and 'next song'
+        int mx = mouse_x, my = mouse_y;
+        int action = -1;
+        bool force = true;              // false for mouse moves and timer wake-ups: those may be rate limited
+
+        if (c == 7) {
+            force = false;
+            textwin_pump_all();
+            audio_pump();
+            if (ticks / 100 != last_sec) {
+                last_sec = ticks / 100;
+                int oh = g_clock_h, om = g_clock_m; bool op = g_clock_pm;
+                update_clock();
+                if (oh != g_clock_h || om != g_clock_m || op != g_clock_pm)
+                    gwin_damage_rect(TRAY_X, TB_Y, TRAY_W + 14, TB_H);     // only the clock changed: repaint the tray
+                gwin_tick();                                             // marks the windows that want a repaint
+                r3_assist_bg();                                          // reminders fire even when the Assistant window is closed (its box keeps running, see gapp_r3_apps.cpp)
+            }
+            if (textwin_take_dirty()) gwin_damage_text_windows();
+        } else if (c == 6) {
+            force = false;
+            gfx_cursor_set(mx, my);
+            if (g_menu) {
+                int it = menu_hit(mx, my);
+                if (it != -1 && it != g_msel) menu_select(it);
+            } else if (gwin_count() > 0) {
+                gwin_move(mx, my, mouse_prev_left);
+            }
+            update_hover(mx, my);
+        } else if (c == 20) {
+            gwin_release(mx, my);
+        } else if (c == 5) {
+            if (g_menu) {
+                int it = menu_hit(mx, my);
+                damage_menu();
+                if (it != -1) { g_menu = false; action = menu_action[it]; }
+                else if (in_menu(mx, my)) { /* banner or separator: stay open */ }
+                else { g_menu = false; }
+            } else if (my >= TB_Y - 8 && (mx - (START_X + 28)) * (mx - (START_X + 28)) + (my - (TB_Y + 20)) * (my - (TB_Y + 20)) < 28 * 28) {
+                g_menu = true; g_msel = 0;                      // clicked the orb
+                damage_menu();
+            } else if (my >= TB_Y) {
+                if (mx >= QL_X && mx < QL_X + 3 * QL_STEP) {
+                    int q = (mx - QL_X) / QL_STEP;
+                    if (q == 0) action = 100 + GA_NOTEPAD;
+                    else if (q == 1) action = 100 + GA_EXPLORER;
+                    else if (q == 2) action = 100 + GA_TERMINAL;
+                } else {
+                    int n = gwin_count();
+                    for (int i = 0; i < n; i++) {
+                        int bx, bw;
+                        wbtn_geom(i, n, &bx, &bw);
+                        if (mx >= bx && mx < bx + bw) { gwin_focus(i); break; }
+                    }
+                }
+            } else if (gwin_hit(mx, my)) {
+                gwin_click(mx, my);
+            } else {
+                int ic = icon_at(mx, my);
+                if (ic != -1) {
+                    int old = g_sel;
+                    if (ic == last_click_icon && ticks - last_click_tick < 50) {
+                        last_click_icon = -1;
+                        g_sel = ic;
+                        action = icon_action[ic];
+                    } else {
+                        g_sel = ic;
+                        last_click_icon = ic;
+                        last_click_tick = ticks;
+                    }
+                    if (old != g_sel) { damage_icon(old); damage_icon(g_sel); }
+                }
+            }
+        } else if (g_menu) {
+            if (c == 27 || c == 's' || c == 'S' || c == '\t') { g_menu = false; damage_menu(); }
+            else if (c == 1) { menu_move(-1); }
+            else if (c == 2) { menu_move(1); }
+            else if (c == '\n') { g_menu = false; damage_menu(); action = menu_action[g_msel]; }
+        } else if (gwin_count() > 0 && gwin_key((int)c)) {
+            /* the window manager marked the window's client area */
+        } else if (c == 's' || c == 'S' || c == '\t') {
+            g_menu = true; g_msel = 0; damage_menu();
+        } else if (c == 'r' || c == 'R') {
+            do_power(1); request_full_repaint();
+        } else if (c == 1 || c == 2 || c == 3 || c == 4) {
+            int old = g_sel;
+            if (c == 1) { if (g_sel % 5 > 0) g_sel--; }
+            else if (c == 2) { if (g_sel % 5 < 4 && g_sel < ICON_COUNT - 1) g_sel++; }
+            else if (c == 3) { if (g_sel >= 5) g_sel -= 5; }
+            else { if (g_sel + 5 < ICON_COUNT) g_sel += 5; }
+            if (old != g_sel) { damage_icon(old); damage_icon(g_sel); }
+        } else if (c == '\n') {
+            action = icon_action[g_sel];
+        }
+
+        if (action != -1) {
+            if (action < 100) refresh();   // close the menu on screen before a text app opens
+            do_action(term, action);
+            if (action < 100 || action >= 200) request_full_repaint();   // text apps and dialogs paint over the whole screen
+        }
+        flush_paint(force || action != -1);
+    }
+}

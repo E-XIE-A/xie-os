@@ -1,0 +1,28 @@
+<html><head><title>Security tests</title>
+<meta http-equiv="refresh" content="1;url=https://example.com/">
+<script>document.write("this never runs"); location = "http://evil.example/";</script>
+<script src="https://evil.example/tracker.js"></script>
+<link rel="stylesheet" href="https://evil.example/theme.css">
+<style>@import url("https://evil.example/x.css"); body { background-image: url(http://evil.example/bg.png); } a:hover { color: red }</style>
+</head>
+<body onload="alert(1)">
+<h1>Security tests</h1>
+<p>This page has 2 scripts, a meta refresh, an onload handler and more. Look at the status bar and click the padlock.</p>
+<ul>
+<li><a href="javascript:alert('x')" onclick="steal()">javascript: link with onclick</a> (refused)</li>
+<li><a href="data:text/html,<h1>hi</h1>">data: link</a> (refused)</li>
+<li><a href="ftp://example.com/file">ftp: link</a> (refused)</li>
+<li><a href="http://user:pass@example.com/">user:password@ link</a> (refused)</li>
+<li><a href="https://xn--e1afmkfd.xn--p1ai/">punycode host xn--e1afmkfd.xn--p1ai (shown raw)</a></li>
+<li><a href="https://exаmple.com/">Non-ASCII look-alike host (refused: type punycode)</a></li>
+<li><a href="http://example.com/">plain http link: warning page first</a></li>
+</ul>
+<iframe src="https://evil.example/ad"></iframe>
+<object data="x.swf"></object>
+<embed src="x.swf">
+<video src="x.mp4"></video>
+<svg><circle r="10"></circle></svg>
+<img src="http://tracker.example/pixel.gif" alt="tracking pixel">
+<p><a href="index.html">Back</a></p>
+<script>alert("third script, after the content")</script>
+</body></html>
