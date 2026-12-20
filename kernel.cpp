@@ -171,11 +171,19 @@ struct IDTEntry {
     unsigned char zero;
     unsigned char type_attr;
     unsigned short offset_high;
+#ifdef __x86_64__
+    unsigned int offset_top;             // 64-bit gates are 16 bytes: the top 32 bits of the handler address, then 32 reserved bits.
+    unsigned int reserved;               // (all our handlers live below 4 GB and the table starts zeroed, so both stay 0)
+#endif
 } __attribute__((packed));
 
 struct IDTPointer {
     unsigned short limit;
+#ifdef __x86_64__
+    unsigned long long base;             // the table address is 64 bits wide in long mode
+#else
     unsigned int base;
+#endif
 } __attribute__((packed));
 
 IDTEntry idt[256];
@@ -1790,8 +1798,22 @@ struct GdtEntry {                        // one 8-byte descriptor of the Global 
     unsigned char base_high;
 } __attribute__((packed));
 
+#ifdef __x86_64__
+struct GdtPointer { unsigned short limit; unsigned long long base; } __attribute__((packed));
+#else
 struct GdtPointer { unsigned short limit; unsigned int base; } __attribute__((packed));
+#endif
 
+#ifdef __x86_64__
+struct Tss {                             // the 64-bit Task State Segment (104 bytes): the CPU only uses rsp0 (called esp0 here) and iomap for us
+    unsigned int link;
+    unsigned long long esp0;             // the kernel stack the CPU switches to when ring 3 is interrupted (offset 4, like the 32-bit TSS)
+    unsigned long long ss0;              // (unused in 64-bit mode: this slot is really "rsp1")
+    unsigned long long rsp2, reserved1, ist[7], reserved2;
+    unsigned short reserved3, iomap;
+} __attribute__((packed));
+GdtEntry g_gdt[7];                       // 0 null, 1 kernel code, 2 kernel data, 3 user code, 4 user data, 5+6 TSS (16 bytes in long mode)
+#else
 struct Tss {                             // Task State Segment: the CPU only uses esp0/ss0 (and iomap) for us
     unsigned int link, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;
     unsigned int eax, ecx, edx, ebx, esp, ebp, esi, edi;
@@ -1800,6 +1822,7 @@ struct Tss {                             // Task State Segment: the CPU only use
 } __attribute__((packed));
 
 GdtEntry g_gdt[6];
+#endif
 GdtPointer g_gdt_ptr;
 extern "C" Tss g_tss;
 Tss g_tss;
@@ -1836,6 +1859,12 @@ unsigned int g_cr3_slot[UA_SLOTS];   // all 0: no app boxes (no PAE/NX)
 #define PAE_SLOT   (PAE_BASE + 0x10000) // the ring 3 app box tables (ua.h): for each box 3 pages = top level, first GB, and 96-98 MB in 4 KB pages
 #define PAE_SLOT_SZ 0x3000u
 #define PAE_NX     0x80000000u          // bit 63 of an entry = bit 31 of its upper half
+#ifdef __x86_64__
+#define PDPTE_F 0x07u                   // long mode: the upper levels must say present + writable + user, the lowest level decides the rights
+#define PAE_PML4 0x470000u              // 9 pages (3 table sets + 6 app boxes): the new top level that long mode needs
+#else
+#define PDPTE_F 0x01u                   // (32-bit PAE: only "present" is allowed in these 4 entries)
+#endif
 extern "C" void syscall_stub();
 extern "C" unsigned int isr_table[32];
 
@@ -2006,21 +2035,32 @@ static void build_pae_tables() {
         pae_put(pdk2, UA_BASE >> 21, (tb + 0x2000) | 0x07, 0);
         pae_put(pdk2, (UA_BASE >> 21) + 1, (UA_SLOT_PHYS(k) + 0x200000u) | 0x87, PAE_NX);
         for (unsigned int i = 0; i < 512; i++) pae_put(ptk2, i, (UA_SLOT_PHYS(k) + (i << 12)) | 0x07, PAE_NX);
-        pae_put(tp, 0, (tb + 0x1000) | 0x01, 0);
-        pae_put(tp, 1, PAE_PD1 | 0x01, 0);
-        pae_put(tp, 2, PAE_PD2 | 0x01, 0);
-        pae_put(tp, 3, PAE_PD3 | 0x01, 0);
+        pae_put(tp, 0, (tb + 0x1000) | PDPTE_F, 0);
+        pae_put(tp, 1, PAE_PD1 | PDPTE_F, 0);
+        pae_put(tp, 2, PAE_PD2 | PDPTE_F, 0);
+        pae_put(tp, 3, PAE_PD3 | PDPTE_F, 0);
         g_cr3_slot[k] = tb;
     }
     unsigned int* top[3] = { (unsigned int*)PAE_PDPT_U, (unsigned int*)PAE_PDPT_S, (unsigned int*)PAE_PDPT_K };
     unsigned int first[3] = { PAE_PD0_U, PAE_PD0_S, PAE_PD0_K };
     for (unsigned int t = 0; t < 3; t++) {
-        pae_put(top[t], 0, first[t] | 0x01, 0);
-        pae_put(top[t], 1, PAE_PD1 | 0x01, 0);
-        pae_put(top[t], 2, PAE_PD2 | 0x01, 0);
-        pae_put(top[t], 3, PAE_PD3 | 0x01, 0);
+        pae_put(top[t], 0, first[t] | PDPTE_F, 0);
+        pae_put(top[t], 1, PAE_PD1 | PDPTE_F, 0);
+        pae_put(top[t], 2, PAE_PD2 | PDPTE_F, 0);
+        pae_put(top[t], 3, PAE_PD3 | PDPTE_F, 0);
     }
+#ifdef __x86_64__
+    // Long mode has one more level: CR3 points to a PML4 page whose first entry points to the 4-entry table we just built.
+    unsigned int roots[3 + UA_SLOTS] = { PAE_PDPT_U, PAE_PDPT_S, PAE_PDPT_K };
+    for (unsigned int k = 0; k < UA_SLOTS; k++) roots[3 + k] = g_cr3_slot[k];
+    unsigned int* pm = (unsigned int*)PAE_PML4;
+    for (unsigned int i = 0; i < (3 + UA_SLOTS) * 1024; i++) pm[i] = 0;
+    for (unsigned int t = 0; t < 3 + UA_SLOTS; t++) pae_put((unsigned int*)(PAE_PML4 + t * 0x1000), 0, roots[t] | 0x07, 0);
+    g_cr3_u = PAE_PML4; g_cr3_s = PAE_PML4 + 0x1000; g_cr3_k = PAE_PML4 + 0x2000;
+    for (unsigned int k = 0; k < UA_SLOTS; k++) g_cr3_slot[k] = PAE_PML4 + (3 + k) * 0x1000;
+#else
     g_cr3_u = PAE_PDPT_U; g_cr3_s = PAE_PDPT_S; g_cr3_k = PAE_PDPT_K;
+#endif
     g_pae_on = 1; g_nx_on = 1;
 }
 
@@ -2067,7 +2107,7 @@ static void stop_screen(const char* why, unsigned int a, unsigned int b, unsigne
 // If a buffer overflow overwrites it, the check at the end of the function fails and we reboot instead of letting the attacker
 // steer the CPU. The canary is random per boot; its lowest byte is 0 so string-copy overflows cannot copy it correctly.
 extern "C" {
-unsigned int __stack_chk_guard = 0x00000AFF;           // (replaced by a random value in seed_canary() right after start-up)
+__UINTPTR_TYPE__ __stack_chk_guard = 0x00000AFF;           // (replaced by a random value in seed_canary() right after start-up)
 void __stack_chk_fail() {
     stop_screen("Stack overflow detected (stack canary was changed)", (__UINTPTR_TYPE__)__builtin_return_address(0), 0, 0);
     for (;;) { asm volatile ("cli; hlt"); }
@@ -2086,7 +2126,11 @@ __attribute__((no_stack_protector)) static void seed_canary() {
 void init_security() {
     // the GDT: 0 null, 1 kernel code (ring 0), 2 kernel data, 3 user code (ring 3), 4 user data, 5 TSS
     gdt_set(0, 0, 0, 0, 0);
+#ifdef __x86_64__
+    gdt_set(1, 0, 0xFFFFF, 0x9A, 0xAF);                  // 64-bit kernel code: the "L" flag (0x20) is set, "D" is clear
+#else
     gdt_set(1, 0, 0xFFFFF, 0x9A, 0xCF);
+#endif
     gdt_set(2, 0, 0xFFFFF, 0x92, 0xCF);
     gdt_set(3, 0, 0xFFFFF, 0xFA, 0xCF);
     gdt_set(4, 0, 0xFFFFF, 0xF2, 0xCF);
@@ -2094,12 +2138,30 @@ void init_security() {
     for (unsigned int i = 0; i < sizeof(Tss); i++) {
         t[i] = 0;
     }
+#ifndef __x86_64__
     g_tss.ss0 = 0x10;                                    // the kernel stack segment used when ring 3 is interrupted
+#endif
     g_tss.esp0 = 0x3F0000;                               // (enter_user sets the real value)
     g_tss.iomap = sizeof(Tss);                           // no I/O permission bitmap: ring 3 may not use ANY port
     gdt_set(5, (__UINTPTR_TYPE__)&g_tss, sizeof(Tss) - 1, 0x89, 0x00);
     g_gdt_ptr.limit = sizeof(g_gdt) - 1;
     g_gdt_ptr.base = (__UINTPTR_TYPE__)g_gdt;
+#ifdef __x86_64__
+    asm volatile (                                       // 64-bit mode has no "ljmp": push the new CS and an address, then "return far"
+        "lgdt %0\n"
+        "pushq $0x08\n"
+        "leaq 1f(%%rip), %%rax\n"
+        "pushq %%rax\n"
+        "lretq\n"
+        "1:\n"
+        "mov $0x10, %%ax\n"
+        "mov %%ax, %%ds\n"
+        "mov %%ax, %%es\n"
+        "mov %%ax, %%fs\n"
+        "mov %%ax, %%gs\n"
+        "mov %%ax, %%ss\n"
+        : : "m"(g_gdt_ptr) : "rax", "memory");
+#else
     asm volatile (
         "lgdt %0\n"
         "ljmp $0x08, $1f\n"
@@ -2111,6 +2173,7 @@ void init_security() {
         "mov %%ax, %%gs\n"
         "mov %%ax, %%ss\n"
         : : "m"(g_gdt_ptr) : "ax", "memory");
+#endif
     asm volatile ("ltr %%ax" : : "a"((unsigned short)0x28));
     build_page_tables();
     if (cpu_has_pae_nx()) build_pae_tables();             // NX: data can no longer be run as code
@@ -2169,18 +2232,18 @@ static const char* fault_name(unsigned int vec, unsigned int err) {
 extern "C" void exception_handler(unsigned int* regs) {
     unsigned int vec = regs[8], err = regs[9], eip = regs[10], cs = regs[11];
     if ((cs & 3) == 3 && g_sbx_active) {                  // the browser renderer broke a rule: stop only the renderer
-        unsigned int cr2 = 0;
+        __UINTPTR_TYPE__ cr2 = 0;
         if (vec == 14) asm volatile ("mov %%cr2, %0" : "=r"(cr2));
         sbx_crash(fault_name(vec, err), eip, cr2);
     }
     if ((cs & 3) == 3 && g_user_running) {
-        unsigned int cr2 = 0;
+        __UINTPTR_TYPE__ cr2 = 0;
         if (vec == 14) {
             asm volatile ("mov %%cr2, %0" : "=r"(cr2));
         }
         kill_user(fault_name(vec, err), eip, vec == 14, cr2, err);
     }
-    { unsigned int cr2 = 0; asm volatile ("mov %%cr2, %0" : "=r"(cr2)); stop_screen(fault_name(vec, err), eip, vec == 14 ? cr2 : err, vec); }   // a fault inside the kernel itself
+    { __UINTPTR_TYPE__ cr2 = 0; asm volatile ("mov %%cr2, %0" : "=r"(cr2)); stop_screen(fault_name(vec, err), eip, vec == 14 ? cr2 : err, vec); }   // a fault inside the kernel itself
 }
 
 static bool user_range_ok(unsigned int p, unsigned int len) {

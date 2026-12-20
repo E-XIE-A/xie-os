@@ -36,8 +36,13 @@ What it does NOT do: it does not make XIE faster by itself and it adds no new fe
 - **2a DONE:** `boot64/` holds a tiny 64-bit C++ kernel that XIE's real, unchanged boot loader starts. It switches to long mode, maps 4 GB, draws on the 1440x900 screen and prints a 64-bit division result. Build with `bash boot64/build64.sh`, run with `boot64/run-k64.ps1`.
 - **2b DONE:** 64-bit interrupt table, remapped PIC, 100 Hz timer, keyboard echo and a crash report screen (Esc triggers a test crash). Files: `boot64/k64_isr.asm`, `k64_main.cpp`.
 - **Mouse, 2c and 2d DONE** (in `boot64/k64_main.cpp`): PS/2 mouse with an arrow, a free-list heap (`kmalloc`/`kfree`), a scrolling text console, and our own ATA disk driver. The disk driver reads sectors directly instead of through the BIOS, so the BIOS thunk is no longer needed for 64-bit mode.
-- **Stage 2e started (measured December 20, 2026):** 42 of the 43 real kernel source files already compile as 64-bit (`-m64 -mgeneral-regs-only`). Only `kernel.cpp` does not. Its remaining 64-bit problems are all in the core: the GDT, TSS (`ltr`, `ljmp`), 8-byte IDT entries, reading CR2, PAE paging with per-box page tables, plus the assembly files `kernel_entry.asm`, `kernel_sec.asm` (enter_user, leave_user, syscall stub, context save) and `rm_thunk.asm` (BIOS disk helper, replaced by the native ATA driver in `gfx_blk.cpp`).
-- Next: rewrite that core for 64-bit (2e-core), boot the real desktop in 64-bit without app boxes (2e-desktop), then Stage 3.
+- **Stage 2e DONE (December 20, 2026):** the real XIE kernel is built as a 64-bit program (`bash k64/build64k.sh` after `bash build.sh`; run `run64.ps1`). It boots to the log-on screen and desktop; Notepad, Settings and Files work; the Web page renderer runs in its sandbox box. How:
+  - `k64/k64core.asm` replaces `kernel_entry.asm` and `kernel_sec.asm`: boot entry that switches to long mode, 64-bit interrupt/exception/system-call doors, `enter_user`/`leave_user`.
+  - The doors build a small 32-bit-style register block, so all the C++ handlers and the 32-bit app boxes (which run in the CPU's compatibility mode) work unchanged.
+  - `kernel.cpp` got `#ifdef __x86_64__` blocks: 16-byte IDT entries, 64-bit TSS, GDT with a 64-bit code segment, a PML4 page on top of the existing PAE tables, 64-bit control-register reads.
+  - Disk access uses the native ATA driver; the BIOS disk helper is not used.
+  - The old 32-bit build still works and is still the default `os.img`.
+- Not yet tested in 64-bit: HTTPS (the TLS box and the e1000 network card), sound, all attack tests and fuzzers, USB boot. Next: Stage 3 testing sweep, Stage 5 security upgrades (SMEP/SMAP, KASLR), then UEFI.
 - Compile the kernel with `-m64 -mno-red-zone -mgeneral-regs-only` (no floating-point registers in kernel code).
 - New 64-bit GDT, IDT (16-byte gates), TSS and interrupt stubs; timer, keyboard, mouse, heap, console.
 - Disk: keep the BIOS route first (a thunk that drops from 64-bit back to real mode and returns, like the existing `rm_thunk`), so any BIOS-bootable disk still works. A native AHCI / NVMe driver comes with the UEFI stage.

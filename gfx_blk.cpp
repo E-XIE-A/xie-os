@@ -128,7 +128,10 @@ static bool bios_write(unsigned int lba, const void* buf) {
         for (int i = 0; i < 512; i++) bios_cache[(lba - bios_cache_lba) * 512 + i] = s[i];
     return true;
 }
-static bool bios_has_fat() {                            // does the boot disk have a FAT32 partition in its partition table?
+static bool bios_has_fat() {
+#ifdef __x86_64__
+    return false;                                       // the 64-bit kernel cannot call the BIOS: it uses its own ATA driver
+#endif                            // does the boot disk have a FAT32 partition in its partition table?
     if (*(volatile unsigned int*)0x5F14 != 0x544F4F42 || *(volatile unsigned char*)0x5F10 < 0x80) return false;
     static unsigned char s[512];
     if (!bios_read(0, s) || s[510] != 0x55 || s[511] != 0xAA) return false;

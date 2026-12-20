@@ -18,3 +18,5 @@ osV10.img
 backup/
 _to_delete/
 __pycache__/
+os64.img
+kernel64.bin
