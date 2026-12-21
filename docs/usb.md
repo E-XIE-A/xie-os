@@ -32,4 +32,9 @@ tell me the PC's make and model.
 ## Internal SATA disks (AHCI)
 XIE also has a SATA driver. If you write `xie-stick.img` onto an internal SATA disk or SSD (from another computer, or put a second disk
 in a spare PC) and boot from it, XIE uses that disk the same way as the stick. Safety rule: XIE only ever writes to a SATA disk that
-already holds an XIE system partition (type 0xDA). Every other disk is only listed by `hwinfo` ("left alone"). NVMe SSDs are not supported yet.
+already holds an XIE system partition (type 0xDA). Every other disk is only listed by `hwinfo` ("left alone"). 
+
+## NVMe SSDs
+XIE has an NVMe driver as well (the SSDs in most modern laptops), with the same safety rule: it only writes to an NVMe disk that already holds an
+XIE system partition (type 0xDA); other disks are only listed. Only SSDs with 512-byte sectors work for now (most do; some report 4096).
+Writing the image onto an internal NVMe SSD is done from another computer. Do NOT do this on a disk that has anything you want to keep.

@@ -5,6 +5,7 @@
 #include "api.h"
 #include "gfx_usb.h"
 #include "gfx_ahci.h"
+#include "gfx_nvme.h"
 #include "gfx.h"
 #include "gfx_text.h"
 #include "gfx_shell.h"
@@ -1061,6 +1062,7 @@ struct DiskHeader {
 };
 
 bool disk_present = false;
+bool g_disk_nvme = false;              // the system disk is the XIE partition on an NVMe SSD
 bool g_disk_ahci = false;              // the system disk is the XIE partition on a SATA disk
 bool g_disk_usb = false;               // the system disk is the XIE partition on a USB stick (no ATA disk found)
 unsigned int sector_words[128];
@@ -1115,6 +1117,7 @@ bool ata_setup(unsigned int lba) {
 bool disk_read_sector(unsigned int lba, unsigned short* buffer) {
     if (g_disk_usb) return usb_sys_read(lba, buffer);
     if (g_disk_ahci) return ahci_sys_read(lba, buffer);
+    if (g_disk_nvme) return nvme_sys_read(lba, buffer);
     if (!ata_setup(lba)) {
         return false;
     }
@@ -1131,6 +1134,7 @@ bool disk_read_sector(unsigned int lba, unsigned short* buffer) {
 bool disk_write_sector(unsigned int lba, unsigned short* buffer) {
     if (g_disk_usb) return usb_sys_write(lba, buffer);
     if (g_disk_ahci) return ahci_sys_write(lba, buffer);
+    if (g_disk_nvme) return nvme_sys_write(lba, buffer);
     if (!ata_setup(lba)) {
         return false;
     }
@@ -1154,6 +1158,7 @@ void disk_init() {
     disk_present = (status != 0 && status != 0xFF);
     if (!disk_present && usb_sys_present()) { disk_present = true; g_disk_usb = true; }
     if (!disk_present && ahci_sys_present()) { disk_present = true; g_disk_ahci = true; }
+    if (!disk_present && nvme_sys_present()) { disk_present = true; g_disk_nvme = true; }
 }
 
 int disk_save(Terminal& term) {
@@ -3265,8 +3270,9 @@ void run_command(Terminal& term, const char* command) {
         term.print("XIE hardware report (send this if something does not work):\n");
         term.print(hb);
         char hb2[500]; ahci_report(hb2, sizeof(hb2)); term.print(hb2);
-        term.print(g_disk_ahci ? "System disk: the XIE partition on a SATA disk\n" : g_disk_usb ? "System disk: the XIE partition on the USB stick\n" : (disk_present ? "System disk: IDE/ATA\n" : "System disk: NONE (no profile or settings can be saved)\n"));
-        term.print(blk_present() ? (blk_kind() == 3 ? "Data drive: found (partition on the USB stick)\n" : blk_kind() == 4 ? "Data drive: found (partition on the SATA disk)\n" : (blk_kind() == 1 ? "Data drive: found (IDE)\n" : "Data drive: found\n")) : "Data drive: none\n");
+        char hb3[300]; nvme_report(hb3, sizeof(hb3)); term.print(hb3);
+        term.print(g_disk_nvme ? "System disk: the XIE partition on an NVMe SSD\n" : g_disk_ahci ? "System disk: the XIE partition on a SATA disk\n" : g_disk_usb ? "System disk: the XIE partition on the USB stick\n" : (disk_present ? "System disk: IDE/ATA\n" : "System disk: NONE (no profile or settings can be saved)\n"));
+        term.print(blk_present() ? (blk_kind() == 3 ? "Data drive: found (partition on the USB stick)\n" : blk_kind() == 4 ? "Data drive: found (partition on the SATA disk)\n" : blk_kind() == 5 ? "Data drive: found (partition on the NVMe SSD)\n" : (blk_kind() == 1 ? "Data drive: found (IDE)\n" : "Data drive: found\n")) : "Data drive: none\n");
         term.print(mouse_present ? "Mouse: found\n" : "Mouse: none\n");
         term.print(gfx_ok ? "Screen: graphics mode ok\n" : "Screen: text mode only\n");
     } else if (str_equal(command, "security")) {
@@ -5369,6 +5375,7 @@ extern "C" void kmain() {
     enable_smap();                    // ... and may not touch app memory by accident either
     enable_smep();                    // the kernel itself may never run code that sits in a user page
     ahci_init();
+    nvme_init();
     if (usb_init() && usb_mouse_present()) mouse_present = true;      // USB keyboard, mouse and flash drive (before the disk is looked for)
     if (gfx_ok) {
         gfx_cursor_show(true);
