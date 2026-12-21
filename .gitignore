@@ -20,3 +20,6 @@ _to_delete/
 __pycache__/
 os64.img
 kernel64.bin
+
+esp/
+uefi-vars.fd

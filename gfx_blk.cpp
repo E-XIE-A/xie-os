@@ -5,6 +5,8 @@
 #include "gfx.h"
 #include "gfx_blk.h"
 #include "gfx_vol.h"
+#include "gfx_usb.h"
+#include "gfx_ahci.h"
 
 static inline unsigned char inb(unsigned short port) { unsigned char v; asm volatile ("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void outb(unsigned short port, unsigned char v) { asm volatile ("outb %0, %1" : : "a"(v), "Nd"(port)); }
@@ -144,12 +146,14 @@ static int g_mode = -1;                                 // 0 none, 1 IDE, 2 BIOS
 static void pick() {
     if (g_mode >= 0) return;
     if (bios_has_fat()) g_mode = 2;
-    else g_mode = ide_present() ? 1 : 0;
+    else if (usb_msc_present() && usb_data_start()) g_mode = 3;
+    else if (ahci_data_start()) g_mode = 4;                 // 4 = the FAT32 data partition on an XIE SATA disk (LBA 0 = its first sector)
+    else g_mode = ide_present() ? 1 : 0;      // 3 = the FAT32 partition on the USB stick XIE runs from (LBA 0 = its first sector, like a bare volume)
 }
 bool blk_present() { pick(); return g_mode != 0; }
 int  blk_kind() { pick(); return g_mode; }
-bool blk_raw_read(unsigned int lba, void* buf) { pick(); return g_mode == 2 ? bios_read(lba, buf) : (g_mode == 1 ? ide_read(lba, buf) : false); }
-bool blk_raw_write(unsigned int lba, const void* buf) { pick(); return g_mode == 2 ? bios_write(lba, buf) : (g_mode == 1 ? ide_write(lba, buf) : false); }
+bool blk_raw_read(unsigned int lba, void* buf) { pick(); if (g_mode == 3) return usb_msc_read(usb_data_start() + lba, buf); if (g_mode == 4) return ahci_data_read(lba, buf); return g_mode == 2 ? bios_read(lba, buf) : (g_mode == 1 ? ide_read(lba, buf) : false); }
+bool blk_raw_write(unsigned int lba, const void* buf) { pick(); if (g_mode == 3) return usb_msc_write(usb_data_start() + lba, buf); if (g_mode == 4) return ahci_data_write(lba, buf); return g_mode == 2 ? bios_write(lba, buf) : (g_mode == 1 ? ide_write(lba, buf) : false); }
 // the normal way in: an encrypted data drive is decrypted / encrypted on the way (gfx_vol.cpp); a plain one passes straight through
 bool blk_read(unsigned int lba, void* buf) { pick(); if (g_mode == 1 && vol_active()) return vol_read(lba, buf); return blk_raw_read(lba, buf); }
 bool blk_write(unsigned int lba, const void* buf) { pick(); if (g_mode == 1 && vol_active()) return vol_write(lba, buf); return blk_raw_write(lba, buf); }

@@ -1,0 +1,136 @@
+// xie_efi.c - XIE UEFI loader (BOOTX64.EFI).
+// What it does, in order:
+//   1. finds the FAT drive it was started from and reads \XIE\kernel64.bin, \XIE\programs.bin and \XIE\font.bin
+//   2. asks the firmware for a graphics mode of at least 1440x900 (32 bits per pixel, blue-green-red order)
+//   3. leaves the firmware ("ExitBootServices")
+//   4. runs a small trampoline that copies the kernel to 0x210000, the programs to 0x3E0000 and the font to 0x6000,
+//      writes the screen record at 0x5F00 (the same one the BIOS loader writes), drops back to 32-bit mode and jumps
+//      to the kernel. From there XIE boots exactly as it does from the BIOS loader.
+typedef unsigned long long u64; typedef unsigned int u32; typedef unsigned short u16; typedef unsigned char u8;
+typedef u64 UINTN; typedef u64 EFI_STATUS; typedef void* HANDLE; typedef u16 CHAR16;
+typedef struct { u32 a; u16 b, c; u8 d[8]; } GUID;
+typedef struct { u64 sig; u32 rev, hsize, crc, res; } THDR;
+typedef struct { void* reset; EFI_STATUS (*out)(void*, CHAR16*); } CONOUT;
+typedef struct {
+    THDR hdr; CHAR16* vendor; u32 fwrev; HANDLE cin_h; void* cin; HANDLE cout_h; CONOUT* cout; HANDLE err_h; void* err;
+    void* rt; void** bs; UINTN ntab; void* tab;
+} SYSTAB;
+// boot services are used by slot number (see the UEFI specification)
+#define BS_ALLOC_PAGES 2
+#define BS_GET_MMAP 4
+#define BS_EXIT_BS 26
+#define BS_OPEN_PROTOCOL 32
+#define BS_LOCATE_PROTOCOL 37
+typedef EFI_STATUS (*FN_ALLOC)(u32 type, u32 mem, UINTN pages, u64* addr);
+typedef EFI_STATUS (*FN_MMAP)(UINTN* size, void* map, UINTN* key, UINTN* dsize, u32* dver);
+typedef EFI_STATUS (*FN_EXIT)(HANDLE img, UINTN key);
+typedef EFI_STATUS (*FN_OPEN)(HANDLE h, GUID* g, void** iface, HANDLE agent, HANDLE ctl, u32 attr);
+typedef EFI_STATUS (*FN_LOCATE)(GUID* g, void* reg, void** iface);
+static const GUID G_LOADED = { 0x5B1B31A1, 0x9562, 0x11d2, { 0x8E,0x3F,0x00,0xA0,0xC9,0x69,0x72,0x3B } };
+static const GUID G_SFS    = { 0x964E5B22, 0x6459, 0x11D2, { 0x8E,0x39,0x00,0xA0,0xC9,0x69,0x72,0x3B } };
+static const GUID G_GOP    = { 0x9042A9DE, 0x23DC, 0x4A38, { 0x96,0xFB,0x7A,0xDE,0xD0,0x80,0x51,0x6A } };
+typedef struct { u64 rev; EFI_STATUS (*open_volume)(void*, void**); } SFS;
+typedef struct { u64 rev; EFI_STATUS (*open)(void*, void**, CHAR16*, u64, u64); EFI_STATUS (*close)(void*); void* del;
+                 EFI_STATUS (*read)(void*, UINTN*, void*); } EFILE;
+typedef struct { u32 ver, hres, vres, fmt; u32 mask[4]; u32 ppsl; } GINFO;
+typedef struct { u32 max, mode; GINFO* info; UINTN isize; u64 fb, fbsize; } GMODE;
+typedef struct { EFI_STATUS (*query)(void*, u32, UINTN*, GINFO**); EFI_STATUS (*set)(void*, u32); void* blt; GMODE* mode; } GOP;
+
+static SYSTAB* ST; static void** BS;
+static void say(const char* s) {
+    CHAR16 b[2]; for (; *s; s++) { if (*s == '\n') { b[0] = '\r'; b[1] = 0; ST->cout->out(ST->cout, b); } b[0] = (u8)*s; b[1] = 0; ST->cout->out(ST->cout, b); }
+}
+static void sayn(u64 v) { char t[24]; int n = 0; if (!v) t[n++] = '0'; while (v) { t[n++] = '0' + v % 10; v /= 10; } char o[25]; int k = 0; while (n) o[k++] = t[--n]; o[k] = 0; say(o); }
+static void hang(const char* why) { say("\nXIE loader stopped: "); say(why); say("\n"); for (;;) __asm__ volatile ("hlt"); }
+
+static EFI_STATUS read_file(void* root, const char* name, void* buf, UINTN max, UINTN* got) {
+    CHAR16 w[40]; int i = 0; for (; name[i] && i < 38; i++) w[i] = (u8)name[i]; w[i] = 0;
+    EFILE* f = 0; EFI_STATUS s = ((EFILE*)root)->open(root, (void**)&f, w, 1, 0);
+    if (s) return s;
+    UINTN n = max; s = f->read(f, &n, buf); f->close(f); *got = n; return s;
+}
+
+// ---- the trampoline: position independent, copied to a page below 4 GB; parameters at +0x800, GDT at +0x900 ----
+__asm__(
+".text\n.globl tramp_start\n.globl tramp_end\n.intel_syntax noprefix\n"
+"tramp_start:\n"
+"  cli\n"
+"  lea rbx, [rip + tramp_start]\n"
+"  mov rsi, [rbx + 0x800]\n   mov rdi, 0x210000\n   mov rcx, [rbx + 0x808]\n   cld\n   rep movsb\n"       // kernel
+"  mov rsi, [rbx + 0x810]\n   mov rdi, 0x3E0000\n   mov rcx, [rbx + 0x818]\n   rep movsb\n"                 // programs
+"  mov rsi, [rbx + 0x820]\n   mov rdi, 0x6000\n   mov rcx, 4096\n   rep movsb\n"                           // font
+"  mov dword ptr [0x5F00], 0x21455856\n"
+"  mov rax, [rbx + 0x828]\n   mov [0x5F04], eax\n   mov rax, [rbx + 0x830]\n   mov [0x5F08], eax\n"       // screen record
+"  lgdt [rbx + 0x940]\n"
+"  lea rax, [rip + code32]\n"
+"  push 0x08\n  push rax\n  retfq\n"
+".code32\n"
+"code32:\n"
+"  mov ax, 0x10\n  mov ds, ax\n  mov es, ax\n  mov ss, ax\n  mov fs, ax\n  mov gs, ax\n"
+"  mov eax, cr0\n  and eax, 0x7FFFFFFF\n  mov cr0, eax\n"
+"  mov eax, cr4\n  and eax, 0xFFFDFFFF\n  mov cr4, eax\n"
+"  mov ecx, 0xC0000080\n  rdmsr\n  and eax, 0xFFFFFEFF\n  wrmsr\n"
+"  mov esp, 0x3F0000\n  mov eax, 0x210000\n  jmp eax\n"
+".code64\n"
+"tramp_end:\n"
+".att_syntax prefix\n");
+extern u8 tramp_start[], tramp_end[];
+
+static void copy(void* d, const void* s, UINTN n) { u8* a = d; const u8* b = s; while (n--) *a++ = *b++; }
+
+EFI_STATUS efi_main(HANDLE image, SYSTAB* st) {
+    ST = st; BS = (void**)st->bs; u64 *bsraw = (u64*)st->bs; (void)bsraw;
+    BS = (void**)((u8*)st->bs + 24);
+    FN_ALLOC alloc = (FN_ALLOC)BS[BS_ALLOC_PAGES]; FN_MMAP getmap = (FN_MMAP)BS[BS_GET_MMAP]; FN_EXIT xit = (FN_EXIT)BS[BS_EXIT_BS];
+    FN_OPEN openp = (FN_OPEN)BS[BS_OPEN_PROTOCOL]; FN_LOCATE locate = (FN_LOCATE)BS[BS_LOCATE_PROTOCOL];
+    say("XIE UEFI loader\n");
+    // keep the places the kernel needs free of our own buffers
+    u64 a;
+    a = 0x200000; alloc(2, 2, 0x400, &a);              // 2 MB .. 6 MB: kernel, programs, stack
+    a = 0x5000;   alloc(2, 2, 3, &a);                  // 0x5000..0x7FFF: screen record and font
+    // 1. files
+    u8* lo = 0; void* img = 0;
+    if (openp(image, (GUID*)&G_LOADED, (void**)&lo, image, 0, 1)) hang("no loaded-image protocol");
+    HANDLE dev = *(HANDLE*)(lo + 24);
+    SFS* sfs = 0; if (openp(dev, (GUID*)&G_SFS, (void**)&sfs, image, 0, 1)) hang("the start-up drive is not FAT");
+    void* root = 0; if (sfs->open_volume(sfs, &root)) hang("cannot open the drive");
+    u64 kb = 0, pb = 0, fb = 0; (void)img;
+    kb = 0x7FFFFFFF; if (alloc(1, 2, 0x300, &kb)) hang("out of memory (kernel)");     // 3 MB: kernel buffer (max 1.9 MB)
+    pb = 0x7FFFFFFF; if (alloc(1, 2, 8, &pb)) hang("out of memory (programs)");
+    fb = 0x7FFFFFFF; if (alloc(1, 2, 2, &fb)) hang("out of memory (font)");
+    UINTN klen = 0, plen = 0, flen = 0;
+    if (read_file(root, "XIE\\kernel64.bin", (void*)kb, 0x300000, &klen) || klen < 4096) hang("cannot read \\XIE\\kernel64.bin");
+    if (read_file(root, "XIE\\programs.bin", (void*)pb, 0x8000, &plen) || plen == 0) hang("cannot read \\XIE\\programs.bin");
+    if (read_file(root, "XIE\\font.bin", (void*)fb, 0x2000, &flen) || flen < 4096) hang("cannot read \\XIE\\font.bin");
+    say("kernel bytes: "); sayn(klen); say("\n");
+    // 2. graphics
+    GOP* gop = 0; if (locate((GUID*)&G_GOP, 0, (void**)&gop)) hang("no graphics output");
+    u32 best = 0xFFFFFFFF; u64 bestarea = ~0ULL;
+    for (u32 m = 0; m < gop->mode->max; m++) {
+        UINTN sz; GINFO* gi = 0; if (gop->query(gop, m, &sz, &gi)) continue;
+        if (gi->fmt != 1 || gi->hres < 1440 || gi->vres < 900) continue;
+        u64 ar = (u64)gi->hres * gi->vres; if (ar < bestarea) { bestarea = ar; best = m; }
+    }
+    if (best == 0xFFFFFFFF) hang("no 1440x900 (or larger) graphics mode with blue-green-red pixels");
+    gop->set(gop, best);
+    u64 lfb = gop->mode->fb; u32 pitch = gop->mode->info->ppsl * 4;
+    if (lfb >= 0x100000000ULL) hang("screen memory is above 4 GB");
+    say("screen "); sayn(gop->mode->info->hres); say("x"); sayn(gop->mode->info->vres); say("\n");
+    // 3. the trampoline page and its parameters
+    u64 t = 0xFFFFFFFF; if (alloc(1, 2, 1, &t)) hang("out of memory (trampoline)");
+    u8* tp = (u8*)t; for (int i = 0; i < 4096; i++) tp[i] = 0;
+    copy(tp, tramp_start, (UINTN)(tramp_end - tramp_start));
+    u64* par = (u64*)(tp + 0x800);
+    par[0] = kb; par[1] = (klen + 7) & ~7ULL; par[2] = pb; par[3] = (plen + 7) & ~7ULL; par[4] = fb; par[5] = lfb; par[6] = pitch;
+    u64* gdt = (u64*)(tp + 0x900); gdt[0] = 0; gdt[1] = 0x00cf9a000000ffffULL; gdt[2] = 0x00cf92000000ffffULL;
+    u8* gp = tp + 0x940; *(u16*)gp = 23; *(u64*)(gp + 2) = (u64)(tp + 0x900);
+    // 4. leave the firmware
+    UINTN msz = 0, key = 0, dsz = 0; u32 dv = 0; static u8 mm[65536];
+    for (int tries = 0; tries < 8; tries++) {
+        msz = sizeof(mm); if (getmap(&msz, mm, &key, &dsz, &dv)) continue;
+        if (!xit(image, key)) break;
+    }
+    ((void (*)(void))tp)();
+    for (;;) __asm__ volatile ("hlt");
+    return 0;
+}

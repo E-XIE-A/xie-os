@@ -32,7 +32,7 @@ if (-not $NoAccel -and $accelHelp -match "whpx") { $accelArgs = @("-accel", "whp
 else { $accelArgs = @("-accel", "tcg,tb-size=256"); Write-Host "XIE speed: software emulation (slow). Turn on Windows Hypervisor Platform for a big speed-up, see the comment in run.ps1" }
 $qemuArgs = @(
     "-m", "128",
-    "-drive", "format=raw,file=os.img,if=ide,index=0",
+    "-drive", "format=raw,file=os64.img,if=ide,index=0",
     "-drive", "format=raw,file=disk.img,if=ide,index=1",
     "-audiodev", "$audioDrv,id=snd0",
     "-machine", "pcspk-audiodev=snd0",

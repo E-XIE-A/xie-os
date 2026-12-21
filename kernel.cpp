@@ -3,6 +3,8 @@
 #include "ua.h"
 #include "ua_layout.h"            // written by build.sh: where the renderer's program code ends (SB_TEXT_END)
 #include "api.h"
+#include "gfx_usb.h"
+#include "gfx_ahci.h"
 #include "gfx.h"
 #include "gfx_text.h"
 #include "gfx_shell.h"
@@ -202,6 +204,14 @@ extern "C" void spurious15_stub();
 // Crypto library (gfx_crypto.cpp): every key press / mouse packet feeds its random number pool with the exact CPU time.
 extern "C" void crypto_entropy_event(unsigned int source);
 
+extern "C" void kbd_push_scancode(unsigned char scancode) {      // used by the USB keyboard driver: same queue as the PS/2 keyboard
+    int next = (key_head + 1) % 64;
+    if (next != key_tail) {
+        key_buffer[key_head] = scancode;
+        key_head = next;
+    }
+}
+
 extern "C" void keyboard_handler() {
     unsigned char status = inb(0x64);
     if ((status & 0x01) && !(status & 0x20)) {
@@ -258,6 +268,41 @@ bool mouse_present = false;
 
 extern "C" void mouse_stub();
 
+void mouse_apply(int dx, int dy, bool left) {          // dx right, dy UP; used by the PS/2 and the USB mouse
+    int frac_x = mouse_frac_x + dx * mouse_gain_num;
+    int frac_y = mouse_frac_y - dy * mouse_gain_num;
+    int step_x = frac_x / mouse_gain_den;
+    int step_y = frac_y / mouse_gain_den;
+    mouse_frac_x = frac_x - step_x * mouse_gain_den;
+    mouse_frac_y = frac_y - step_y * mouse_gain_den;
+    int new_x = mouse_x + step_x;
+    int new_y = mouse_y + step_y;
+    if (new_x < 0) {
+        new_x = 0;
+    }
+    if (new_x > mouse_max_x) {
+        new_x = mouse_max_x;
+    }
+    if (new_y < 0) {
+        new_y = 0;
+    }
+    if (new_y > mouse_max_y) {
+        new_y = mouse_max_y;
+    }
+    if (new_x != mouse_x || new_y != mouse_y) {
+        mouse_x = new_x;
+        mouse_y = new_y;
+        mouse_moved = true;
+    }
+    if (left && !mouse_prev_left) {
+        mouse_clicked = true;
+    }
+    if (!left && mouse_prev_left) {
+        mouse_released = true;
+    }
+    mouse_prev_left = left;
+}
+
 extern "C" void mouse_handler() {
     unsigned char status = inb(0x64);
     if ((status & 0x01) && (status & 0x20)) {
@@ -281,39 +326,7 @@ extern "C" void mouse_handler() {
                     if (flags & 0x20) {
                         dy = dy - 256;
                     }
-                    int frac_x = mouse_frac_x + dx * mouse_gain_num;
-                    int frac_y = mouse_frac_y - dy * mouse_gain_num;
-                    int step_x = frac_x / mouse_gain_den;
-                    int step_y = frac_y / mouse_gain_den;
-                    mouse_frac_x = frac_x - step_x * mouse_gain_den;
-                    mouse_frac_y = frac_y - step_y * mouse_gain_den;
-                    int new_x = mouse_x + step_x;
-                    int new_y = mouse_y + step_y;
-                    if (new_x < 0) {
-                        new_x = 0;
-                    }
-                    if (new_x > mouse_max_x) {
-                        new_x = mouse_max_x;
-                    }
-                    if (new_y < 0) {
-                        new_y = 0;
-                    }
-                    if (new_y > mouse_max_y) {
-                        new_y = mouse_max_y;
-                    }
-                    if (new_x != mouse_x || new_y != mouse_y) {
-                        mouse_x = new_x;
-                        mouse_y = new_y;
-                        mouse_moved = true;
-                    }
-                    bool left = (flags & 0x01) != 0;
-                    if (left && !mouse_prev_left) {
-                        mouse_clicked = true;
-                    }
-                    if (!left && mouse_prev_left) {
-                        mouse_released = true;
-                    }
-                    mouse_prev_left = left;
+                    mouse_apply(dx, dy, (flags & 0x01) != 0);
                 }
             }
         }
@@ -356,7 +369,7 @@ bool mouse_send(unsigned char value) {
 }
 
 void mouse_init() {
-    while (inb(0x64) & 1) {
+    for (int fl = 0; fl < 64 && (inb(0x64) & 1) && inb(0x64) != 0xFF; fl++) {
         inb(0x60);
     }
     if (!kbc_wait_write()) {
@@ -495,6 +508,7 @@ void draw_clock() {
 
 extern "C" unsigned int timer_handler(unsigned int esp) {
     ticks++;
+    usb_tick();                         // USB keyboard / mouse reports (does nothing without a USB controller)
     if (ticks % 100 == 0) {
         draw_clock();
     }
@@ -550,7 +564,7 @@ void init_interrupts() {
     idt_pointer.base = (__UINTPTR_TYPE__)idt;
     remap_pic();
     mouse_init();
-    while (inb(0x64) & 1) {
+    for (int fl = 0; fl < 64 && (inb(0x64) & 1) && inb(0x64) != 0xFF; fl++) {
         inb(0x60);
     }
     asm volatile ("lidt %0" : : "m"(idt_pointer));
@@ -1047,6 +1061,8 @@ struct DiskHeader {
 };
 
 bool disk_present = false;
+bool g_disk_ahci = false;              // the system disk is the XIE partition on a SATA disk
+bool g_disk_usb = false;               // the system disk is the XIE partition on a USB stick (no ATA disk found)
 unsigned int sector_words[128];
 
 bool ata_wait_ready() {
@@ -1097,6 +1113,8 @@ bool ata_setup(unsigned int lba) {
 }
 
 bool disk_read_sector(unsigned int lba, unsigned short* buffer) {
+    if (g_disk_usb) return usb_sys_read(lba, buffer);
+    if (g_disk_ahci) return ahci_sys_read(lba, buffer);
     if (!ata_setup(lba)) {
         return false;
     }
@@ -1111,6 +1129,8 @@ bool disk_read_sector(unsigned int lba, unsigned short* buffer) {
 }
 
 bool disk_write_sector(unsigned int lba, unsigned short* buffer) {
+    if (g_disk_usb) return usb_sys_write(lba, buffer);
+    if (g_disk_ahci) return ahci_sys_write(lba, buffer);
     if (!ata_setup(lba)) {
         return false;
     }
@@ -1132,6 +1152,8 @@ void disk_init() {
     }
     unsigned char status = inb(0x1F7);
     disk_present = (status != 0 && status != 0xFF);
+    if (!disk_present && usb_sys_present()) { disk_present = true; g_disk_usb = true; }
+    if (!disk_present && ahci_sys_present()) { disk_present = true; g_disk_ahci = true; }
 }
 
 int disk_save(Terminal& term) {
@@ -3237,6 +3259,16 @@ void run_command(Terminal& term, const char* command) {
     } else if (starts_with(command, "echo ")) {
         term.print(command + 5);
         term.print("\n");
+    } else if (str_equal(command, "hwinfo")) {
+        char hb[700];
+        usb_report(hb, sizeof(hb));
+        term.print("XIE hardware report (send this if something does not work):\n");
+        term.print(hb);
+        char hb2[500]; ahci_report(hb2, sizeof(hb2)); term.print(hb2);
+        term.print(g_disk_ahci ? "System disk: the XIE partition on a SATA disk\n" : g_disk_usb ? "System disk: the XIE partition on the USB stick\n" : (disk_present ? "System disk: IDE/ATA\n" : "System disk: NONE (no profile or settings can be saved)\n"));
+        term.print(blk_present() ? (blk_kind() == 3 ? "Data drive: found (partition on the USB stick)\n" : blk_kind() == 4 ? "Data drive: found (partition on the SATA disk)\n" : (blk_kind() == 1 ? "Data drive: found (IDE)\n" : "Data drive: found\n")) : "Data drive: none\n");
+        term.print(mouse_present ? "Mouse: found\n" : "Mouse: none\n");
+        term.print(gfx_ok ? "Screen: graphics mode ok\n" : "Screen: text mode only\n");
     } else if (str_equal(command, "security")) {
         term.print("XIE security status (honest version)\n");
         term.print(" [on ] log-on passwords: Argon2id + salt + lockout\n");
@@ -5336,6 +5368,8 @@ extern "C" void kmain() {
     lock_tables();                    // the interrupt table and the segment table become read-only
     enable_smap();                    // ... and may not touch app memory by accident either
     enable_smep();                    // the kernel itself may never run code that sits in a user page
+    ahci_init();
+    if (usb_init() && usb_mouse_present()) mouse_present = true;      // USB keyboard, mouse and flash drive (before the disk is looked for)
     if (gfx_ok) {
         gfx_cursor_show(true);
         gdlg_boot_splash();

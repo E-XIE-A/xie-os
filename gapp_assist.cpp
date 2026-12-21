@@ -217,10 +217,17 @@ static void as_draw(GWin* w, int cx, int cy) {
     int x = cx + 14;
     for (int i = 0; i < 4; i++) { int cw = a_slen(chips[i]) * 8 + 20; gfx_blend_gv(x, cy + CHIP_Y, cw, 24, 0x2A323A, 0x2A323A, 255, 255, 10, 10); gfx_blend_gv(x + 1, cy + CHIP_Y + 1, cw - 2, 22, 0x14181D, 0x14181D, 255, 255, 9, 9); gfx_text(x + 10, cy + CHIP_Y + 4, chips[i], 0x8A939E, -1); x += cw + 8; }
     // input box
-    gfx_blend_gv(cx + 10, cy + IN_Y, PW - 20, 30, 0x2A323A, 0x2A323A, 255, 255, 6, 6); gfx_blend_gv(cx + 11, cy + IN_Y + 1, PW - 22, 28, 0x0B0D10, 0x0B0D10, 255, 255, 5, 5);
-    int vis = (PW - 44) / 8, off = in_cur > vis - 1 ? in_cur - (vis - 1) : 0; char tmp[80]; int k = 0;
+    gfx_blend_gv(cx + 10, cy + IN_Y, PW - 62, 30, 0x2A323A, 0x2A323A, 255, 255, 6, 6); gfx_blend_gv(cx + 11, cy + IN_Y + 1, PW - 64, 28, 0x0B0D10, 0x0B0D10, 255, 255, 5, 5);
+    int vis = (PW - 86) / 8, off = in_cur > vis - 1 ? in_cur - (vis - 1) : 0; char tmp[80]; int k = 0;
     for (; k < vis && off + k < in_len; k++) tmp[k] = input[off + k]; tmp[k] = 0;
     gfx_text(cx + 20, cy + IN_Y + 7, tmp, 0xE6E9ED, -1);
+    // round send button (silver disc with a dark arrow)
+    { int bx = cx + PW - 46, by = cy + IN_Y + 2;
+      gfx_blend_gv(bx, by, 26, 26, in_len > 0 ? 0xC8CDD4 : 0x2A323A, in_len > 0 ? 0xC8CDD4 : 0x2A323A, 255, 255, 13, 13);
+      unsigned int ac = in_len > 0 ? 0x0B0D10 : 0x6B7480;
+      gfx_fill(bx + 12, by + 7, 2, 12, ac);                                                     // shaft
+      for (int i = 0; i < 5; i++) { gfx_fill(bx + 12 - i, by + 7 + i, 1, 1, ac); gfx_fill(bx + 13 + i, by + 7 + i, 1, 1, ac); }   // head
+    }
     if ((orb_phase & 8) == 0) gfx_fill(cx + 20 + (in_cur - off) * 8, cy + IN_Y + 6, 2, 18, 0xC8CDD4);
 }
 
@@ -232,6 +239,7 @@ static bool as_click(GWin* w, int x, int y) {
         int cxp = 14;
         for (int i = 0; i < 4; i++) { int cw = a_slen(lab[i]) * 8 + 20; if (x >= cxp && x < cxp + cw) { a_cpy(input, chips[i], 200); in_len = in_cur = a_slen(input); send_line(); return true; } cxp += cw + 8; }
     }
+    if (y >= IN_Y && y < IN_Y + 30 && x >= PW - 46 && x < PW - 20) { send_line(); return true; }
     return false;
 }
 
