@@ -165,7 +165,9 @@ static void pci_scan() {
 struct RxDesc { u32 addr_lo, addr_hi; u16 length, csum; u8 status, errors; u16 special; };
 struct TxDesc { u32 addr_lo, addr_hi; u16 length; u8 cso, cmd, status, css; u16 special; };
 
-static bool usb_nic = false;              // true: the network card is a USB Ethernet adapter (gfx_usb.cpp), not the e1000
+static bool usb_nic = false;
+static bool e1000_ok = false;             // the e1000 card was found and started (it stays usable when a USB adapter is unplugged)
+static u32 usb_gen_seen = 0;              // last value of usb_net_generation() we reacted to              // true: the network card is a USB Ethernet adapter (gfx_usb.cpp), not the e1000
 static volatile u8* nic_regs = 0;         // BAR0 (identity mapped: the address in the register IS the address we use)
 static bool nic_ok = false;
 static volatile RxDesc* rxd; static volatile TxDesc* txd;
@@ -1274,17 +1276,44 @@ static bool in_poll = false;
 void net_init() {
     if (nic_ok) return;
     rng_state ^= ticks;
+    usb_gen_seen = usb_net_generation();
     if (usb_net_present()) {                                     // a USB Ethernet adapter was plugged in at start-up: use it (cable only)
         usb_nic = true; nic_ok = true; memcpy(my_mac, usb_net_mac(), 6);
     } else {
         pci_scan();
-        nic_ok = nic_init();
+        nic_ok = e1000_ok = nic_init();
     }
     net_rand();
     dhcp_state = 0;
 }
 
+// The network cable side changed (USB adapter plugged in or pulled out): forget the old link completely and ask DHCP again.
+static void net_link_reset() {
+    my_ip = my_mask = my_gw = my_dns = 0; dhcp_state = 0; dhcp_offer = 0; dns_got = 0; dns_lport = 0; ping_got = false;
+    memset(arp_cache, 0, sizeof arp_cache);
+    for (int i = 0; i < TCP_MAX; i++) if (conns[i].used && conns[i].state != S_CLOSED) { nlog_end(conns[i].logseq, NS_FAILED); conns[i].state = S_CLOSED; conns[i].err = 1; conns[i].rtx_armed = false; }
+}
+static u32 hp_next = 0;
+static void net_hotplug() {
+    if (!after(hp_next)) return;
+    hp_next = ticks + 100;                                       // once a second
+    usb_hotplug_poll();
+    u32 g = usb_net_generation();
+    if (g == usb_gen_seen) return;
+    usb_gen_seen = g;
+    if (usb_net_present()) {                                     // an adapter appeared: use it from now on
+        usb_nic = true; nic_ok = true; memcpy(my_mac, usb_net_mac(), 6);
+        net_link_reset();
+        nlog_new(NK_NOTE, 0, 0, NS_DONE, "USB Ethernet adapter plugged in");
+    } else if (usb_nic) {                                        // it was pulled out
+        usb_nic = false; nic_ok = e1000_ok;
+        net_link_reset();
+        nlog_new(NK_NOTE, 0, 0, NS_DONE, "USB Ethernet adapter unplugged");
+    }
+}
+
 void net_poll() {
+    if (!in_poll) net_hotplug();
     if (!nic_ok || in_poll) return;
     in_poll = true;
     if (usb_nic) {
@@ -1373,7 +1402,7 @@ static void cmd_status(void (*out)(const char*), const char* arg) {
     }
     l[0] = 0; lcat_num(l, 96, pci_n); lcat(l, 96, " PCI devices found (net pci lists them). Network card: ");
     lcat(l, 96, nic_ok ? (usb_nic ? "USB Ethernet adapter (CDC-ECM)\n" : "Intel e1000\n") : "none\n"); out(l);
-    if (!nic_ok) { out("No network card. Plug in a USB Ethernet adapter before starting XIE (or in QEMU: -nic user,model=e1000).\n"); return; }
+    if (!nic_ok) { out("No network card. Plug in a USB Ethernet adapter (XIE notices it within a second or two), or in QEMU: -nic user,model=e1000.\n"); return; }
     l[0] = 0; lcat(l, 96, "MAC "); for (int i = 0; i < 6; i++) { lcat_hex(l, 96, my_mac[i], 2); if (i < 5) lcat(l, 96, ":"); }
     lcat(l, 96, net_link() ? "  link: up\n" : "  link: DOWN\n"); out(l);
     char t[16];

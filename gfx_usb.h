@@ -22,3 +22,5 @@ bool usb_net_present();
 const unsigned char* usb_net_mac();                      // 6 bytes
 bool usb_net_send(const unsigned char* frame, int len);  // one Ethernet frame (14..1514 bytes, no CRC)
 int  usb_net_recv(unsigned char* out, int max);          // oldest received frame, 0 = none waiting
+unsigned int usb_net_generation();                      // changes every time the adapter appears or disappears
+void usb_hotplug_poll();                                 // sets up newly plugged devices and forgets unplugged ones (PC ports); call about once a second from the main loop

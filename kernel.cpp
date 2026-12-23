@@ -3369,7 +3369,7 @@ void run_command(Terminal& term, const char* command) {
         char hb[700];
         usb_report(hb, sizeof(hb));
         term.print("XIE hardware report (send this if something does not work):\n");
-        term.print("XIE build: uapp50 (USB Ethernet adapter)\n");
+        term.print("XIE build: uapp51 (adapter hot-plug)\n");
         term.print(hb);
         char hb2[500]; ahci_report(hb2, sizeof(hb2)); term.print(hb2);
         char hb3[300]; nvme_report(hb3, sizeof(hb3)); term.print(hb3);

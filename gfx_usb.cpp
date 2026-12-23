@@ -407,6 +407,7 @@ static void ecm_queue_rx(Dev& d, u32 i) {
     barrier(); wr32(g_db, 4 * d.slot, d.bin_dci);
 }
 static Dev* g_ecm = 0;
+static u32 g_ecm_gen = 0;                                    // counts every time the adapter appears or goes away (the network code watches it)
 static void ecm_start(Dev& v) {
     u8 sb[64]; zero(sb, sizeof(sb));
     // the MAC address is stored as text: a string descriptor with 12 hex digits (each one a 16-bit character)
@@ -417,14 +418,15 @@ static void ecm_start(Dev& v) {
         if (hi > 15 || lo > 15) { note("ethernet: bad MAC address. "); v.ecm = false; return; }
         g_ecm_mac[i] = (u8)((hi << 4) | lo);
     }
-    g_ecm_rx = (u8*)pool_alloc(ECM_RXN * ECM_BUF, 64); g_ecm_tx = (u8*)pool_alloc(ECM_BUF, 64);
+    if (!g_ecm_rx) { g_ecm_rx = (u8*)pool_alloc(ECM_RXN * ECM_BUF, 64); g_ecm_tx = (u8*)pool_alloc(ECM_BUF, 64); }   // (once: plugging the adapter in again reuses the same buffers)
     if (!g_ecm_rx || !g_ecm_tx) { note("out of pool (ethernet). "); g_ecm_rx = 0; v.ecm = false; return; }
     control(v, 0x01, 11, 1, v.ecm_data_iface, 0, 0);          // SET_INTERFACE: alternative 1 = the one with the data endpoints
     control(v, 0x21, 0x43, 0x000C, v.ecm_ctl_iface, 0, 0);    // SET_ETHERNET_PACKET_FILTER: our own address + broadcast only (no multicast, not promiscuous)
-    g_ecm = &v; g_ecm_head = g_ecm_tail = 0;
+    g_ecm = &v; g_ecm_head = g_ecm_tail = 0; g_ecm_gen++;
     for (u32 i = 0; i < ECM_RXN; i++) ecm_queue_rx(v, i);
 }
 bool usb_net_present() { return g_ecm != 0; }
+unsigned int usb_net_generation() { return g_ecm_gen; }
 const unsigned char* usb_net_mac() { return g_ecm_mac; }
 // Sends one Ethernet frame (14..1514 bytes, no CRC). Waits until the adapter took it.
 bool usb_net_send(const unsigned char* f, int len) {
@@ -558,7 +560,7 @@ static bool setup_device(const Place& at) {
             } else if ((ikind == 3 || ikind == 6) && attr == 2) { if (addr & 0x80) bin = num; else bout = num; }
         }
     }
-    if (bin && bout && ecm_data >= 0 && ecm_mac_idx && !g_ecm_rx) { v.ecm = true; v.ecm_ctl_iface = (u8)ecm_ctl; v.ecm_data_iface = (u8)ecm_data; v.ecm_mac_str = (u8)ecm_mac_idx; }   // a USB Ethernet adapter (only the first one is used)
+    if (bin && bout && ecm_data >= 0 && ecm_mac_idx && !g_ecm) { v.ecm = true; v.ecm_ctl_iface = (u8)ecm_ctl; v.ecm_data_iface = (u8)ecm_data; v.ecm_mac_str = (u8)ecm_mac_idx; }   // a USB Ethernet adapter (only the first one is used)
     if (bin && bout) {
         v.bin_dci = (u8)(bin * 2 + 1); v.bout_dci = (u8)(bout * 2);
         if (!ring_make(v.bin, 16) || !ring_make(v.bout, 16)) { note("out of pool. "); return false; }
@@ -683,6 +685,39 @@ static void scan_ports() {
         }
         if (g_kbd || g_mouse || g_msc) break;
         wait_ms(500);                                        // nothing useful yet: give slow devices one more chance
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// hot-plug (PC ports only; devices behind a hub are still only found at start-up)
+// Called about once a second from the network code (main program, never from the timer): sets up what was plugged in and forgets what was unplugged.
+// ---------------------------------------------------------------------------------------------------------------
+static u8 g_port_tries[256];                                 // how often we tried to set up the thing on this port (reset when it is unplugged)
+static void remove_port_devices(u32 p) {
+    for (int i = 1; i < MAX_SLOT; i++) {
+        Dev& d = g_dev[i];
+        if (!d.used || d.port != p) continue;
+        if (d.msc) continue;                                 // never forget the flash drive XIE may be running from
+        bool was_ecm = (g_ecm == &d);
+        d.used = false; d.ecm = false; d.nhid = 0;
+        if (was_ecm) { g_ecm = 0; g_ecm_gen++; }
+        g_dcbaa[i] = 0;
+        command(0, 0, (10u << 10) | ((u32)i << 24));          // DISABLE SLOT (the controller stops using it)
+    }
+}
+void usb_hotplug_poll() {
+    if (!g_ok || g_sync) return;
+    for (u32 p = 0; p < g_maxports && p < 256; p++) {
+        u32 off = 0x400 + 0x10 * p, sc = rd32(g_op, off);
+        bool connected = (sc & 1) != 0, have = false, only_msc = false;
+        for (int i = 1; i < MAX_SLOT; i++) if (g_dev[i].used && g_dev[i].port == p) { have = true; if (g_dev[i].msc) only_msc = true; }
+        if (!connected && have) { g_sync++; remove_port_devices(p); g_sync--; }
+        if (!connected) { g_port_tries[p] = 0; continue; }
+        if (have || only_msc || g_port_tries[p] >= 2) continue;
+        g_port_tries[p]++;
+        wait_ms(100);                                        // a plugged-in device needs a moment before it can be reset
+        g_sync++; bool ok = bring_up_port(p); g_sync--;
+        if (ok) g_port_tries[p] = 2;                         // set up: do not try again
     }
 }
 
