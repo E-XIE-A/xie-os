@@ -9,6 +9,10 @@ Most PCs made after about 2012 start through UEFI, not the old BIOS. `uefi/xie_e
    to 0x6000, writes the screen record at 0x5F00 (the same one the BIOS loader writes), drops from 64-bit to 32-bit
    mode and jumps to the kernel. From there XIE boots exactly like the BIOS image (`os64.img`).
 
+Just before step 3 the loader also draws a plain start-up picture (black with a grey XIE). To see the loader's text
+   instead (useful when something does not start), put a small file `XIE\verbose.txt` on the stick (any content, for example the
+   letter 1). The loader also prints where the screen memory is; many new laptops put it above 4 GB, which the kernel handles.
+
 Build: `bash build.sh && bash k64/build64k.sh && bash uefi/build_uefi.sh` makes the `esp/` folder.
 
 Test in QEMU (Windows): `powershell -ExecutionPolicy Bypass -File .\run-uefi.ps1`.

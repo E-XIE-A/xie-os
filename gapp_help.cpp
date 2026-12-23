@@ -13,16 +13,17 @@ struct Topic { const char* title; const char* text; };
 static const Topic topics[] = {
 { "Getting started",
 "Welcome to XIE!\n\n"
-"XIE is a small operating system. It has a desktop, windows,\n"
-"a Start menu, and apps for files, text, pictures, music and video.\n\n"
-"The Start button (the green dinosaur, bottom left) opens the\n"
-"menu with every app. Icons on the desktop open apps too:\n"
-"double-click or select one and press Enter.\n\n"
-"Drag a window by its title bar. The buttons at the top right\n"
-"of a window minimize it or close it. Windows show up as\n"
-"buttons on the taskbar; click one to bring it back.\n\n"
-"Your files live on the data drive (a FAT32 drive). Without it\n"
-"you can still use the apps, but nothing can be saved.\n"
+"XIE is a small operating system written from scratch. It has\n"
+"a desktop, windows, and apps for files, text, pictures, music\n"
+"and video.\n\n"
+"The XIE menu (top left) opens every app. The dock on the left\n"
+"holds the most used ones: Terminal, Files, Code, Web, Assistant.\n\n"
+"Drag a window by its title bar. The buttons at its top right\n"
+"minimize, maximize or close it.\n\n"
+"No mouse?  Alt + arrow keys move the pointer and Alt + Enter\n"
+"clicks. See \"Keyboard shortcuts\".\n\n"
+"Your files live on the data drive (a FAT32 partition). Without\n"
+"it you can still use the apps, but nothing can be saved.\n"
 "See \"The data drive\"." },
 { "Files",
 "The Files app shows the folders and files of the data drive.\n\n"
@@ -81,14 +82,19 @@ static const Topic topics[] = {
 { "The data drive",
 "XIE keeps files on a FAT32 drive, the same format used by\n"
 "USB sticks, so Windows and Linux can read it.\n\n"
-"In QEMU the drive is the file xie-drive.vhd (third drive).\n"
-"To put files on it from Windows: open Disk Management, choose\n"
-"Action > Attach VHD, pick xie-drive.vhd, copy your files, then\n"
-"eject the disk again before starting XIE.\n"
-"Or put them in the media folder and run pack_media.py.\n\n"
-"Always shut XIE down from the Start menu so everything is\n"
+"On a USB stick made with make-stick.ps1 the data drive is the\n"
+"last partition of the stick. In QEMU it is the file\n"
+"xie-drive.vhd (to add files from Windows: Disk Management,\n"
+"Action, Attach VHD, copy the files, then eject the disk).\n\n"
+"Always shut XIE down from the XIE menu so everything is\n"
 "written to the drive." },
 { "Keyboard shortcuts",
+"Without a mouse\n"
+"  Alt + arrows    move the pointer (add Ctrl: big steps)\n"
+"  Alt + Enter     click\n"
+"  Ctrl+Alt+T      open the Terminal\n"
+"  Ctrl+Alt+M      open or close the XIE menu\n"
+"  Alt+Tab         next window       Alt+F4   close window\n\n"
 "Everywhere\n"
 "  Esc            close a menu or dialog\n"
 "  Arrow keys     move in lists\n"
@@ -99,18 +105,21 @@ static const Topic topics[] = {
 "Notepad: type, arrows, Home End PgUp PgDn\n"
 "Task Manager: Up Down, Del ends the task" },
 { "Troubleshooting",
-"No sound?  XIE needs a Sound Blaster 16 sound card. In QEMU\n"
-"add  -device sb16,audiodev=snd0  (run.ps1 does this).\n\n"
-"Files shows \"No data drive found\"?  Start QEMU with\n"
-"-drive format=raw,file=xie-drive.vhd,if=ide,index=2\n\n"
-"A video is jerky?  Make it smaller with pack_media.py:\n"
-"  python tools\\pack_media.py --fps 12 --vsize 400x226\n\n"
-"The screen is black on a real PC?  XIE needs a BIOS (legacy)\n"
-"boot. Turn on CSM / Legacy mode in the firmware setup." },
+"Black screen, or a restart while booting?  Turn Secure Boot\n"
+"off in the PC's setup and boot in UEFI mode (not Legacy).\n\n"
+"Files shows \"No data drive found\"?  The stick needs its last\n"
+"partition; make-stick.ps1 creates it.\n\n"
+"No pointer on a laptop?  Touchpads that use I2C are not\n"
+"supported yet. Plug in a USB mouse, or use Alt + arrows and\n"
+"Alt + Enter.\n\n"
+"No sound?  Sound is still experimental on real PCs.\n\n"
+"Something else wrong on a real PC?  Open the Terminal, type\n"
+"hwinfo and send the text to the XIE author." },
 { "About XIE",
-"XIE is written in x86 assembly and C++ and runs on a PC\n"
-"(or QEMU). It has its own boot loader, kernel, window system,\n"
-"JPEG decoder, FAT32 driver and Sound Blaster 16 driver.\n\n"
+"XIE is written in x86-64 assembly and C++. It starts through\n"
+"UEFI and runs on a PC or in QEMU. It has its own loader,\n"
+"kernel, window system and drivers (USB, SATA, NVMe, audio),\n"
+"a FAT32 driver, and JPEG, PNG and PDF readers.\n\n"
 "Source code: github.com/E-XIE-A/xie-os" },
 };
 #define NT ((int)(sizeof(topics) / sizeof(topics[0])))

@@ -106,10 +106,7 @@ static void blob(int cx, int cy, int rx, int ry, unsigned int c, int a) {
 }
 
 static void aurora_bg() {                                               // used where the wallpaper is not ready yet (boot splash)
-    gfx_gradient_v(0, 0, gfx_w, gfx_h, 0x0C2448, 0x030A18);
-    blob(260, 200, 420, 190, 0x2A8AD0, 3);
-    blob(780, 520, 460, 200, 0x2AB8A0, 3);
-    blob(540, 700, 520, 140, 0x6A4AC8, 3);
+    gfx_gradient_v(0, 0, gfx_w, gfx_h, 0x15191F, 0x0A0C10);            // Dark Pro: plain dark, no colour
 }
 
 static void dim_wallpaper(int a) {                                      // wallpaper + dark veil, for the shutdown screens
@@ -319,15 +316,12 @@ static void splash_status(const char* msg) {
     gfx_clip(0, 360, gfx_w, 24);
     aurora_bg();
     gfx_noclip();
-    gfx_text_glow(gfx_w / 2 - gfx_text_width(msg) / 2, 366, msg, 0xDCEBFA);
+    gfx_text(gfx_w / 2 - gfx_text_width(msg) / 2, 366, msg, 0xC8CDD4, -1);
     gfx_flip_rect(0, 360, gfx_w, 24);
 }
 
 static void splash_wordmark(int wx, int wy, unsigned int c, bool glow) {
-    if (glow) {
-        blob(wx + 76, wy + 28, 190, 80, 0x4AA0F0, 3);
-        big_xie(wx + 3, wy + 4, 8, 0x04101E);                                   // soft shadow
-    }
+    if (glow) big_xie(wx + 3, wy + 4, 8, 0x050608);                             // soft shadow
     big_xie(wx, wy, 8, c);
 }
 
@@ -337,9 +331,8 @@ void gdlg_boot_splash() {
     aurora_bg();
     bool skip = false;
     int wx = (gfx_w - 19 * 8) / 2, wy = 212;
-    unsigned int fade[4] = {0x203858, 0x587CA8, 0xDCEBFA, 0xFFFFFF};
+    unsigned int fade[4] = {0x2A2E34, 0x6A7078, 0xB8BEC6, 0xE6E9EE};
     gfx_flip();
-    gfx_icon(gfx_w / 2 - 28, 108, vi_orb_pal, vi_orb_px, 56, 56);
     for (int i = 0; i < 4; i++) {
         gfx_clip(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
         aurora_bg();
@@ -348,13 +341,13 @@ void gdlg_boot_splash() {
         gfx_flip_rect(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
         if (!skip) skip = splash_wait(25);
     }
-    gfx_blend(wx, wy + 7 * 8 + 14, 19 * 8, 2, 0x6CB8FF, 200);
+    gfx_blend(wx, wy + 7 * 8 + 14, 19 * 8, 2, 0x7A828C, 200);
     const char* tagline = "Built from scratch in C++ and assembly";
-    gfx_text_glow(gfx_w / 2 - gfx_text_width(tagline) / 2, 298, tagline, 0xB4CCE8);
+    gfx_text(gfx_w / 2 - gfx_text_width(tagline) / 2, 298, tagline, 0x8E959E, -1);
     const char* foot = "XIE - a hobby operating system";
-    gfx_text_glow(gfx_w / 2 - gfx_text_width(foot) / 2, gfx_h - 40, foot, 0x8CA8C8);
+    gfx_text(gfx_w / 2 - gfx_text_width(foot) / 2, gfx_h - 40, foot, 0x6C737C, -1);
     gfx_blend_gv(SP_TX - 1, SP_TY - 1, 408, 18, 0xFFFFFF, 0xFFFFFF, 50, 50, 5, 5);   // track
-    gfx_blend_gv(SP_TX, SP_TY, 406, 16, 0x061226, 0x10264A, 235, 235, 5, 5);
+    gfx_blend_gv(SP_TX, SP_TY, 406, 16, 0x0B0D11, 0x1A1E24, 235, 235, 5, 5);
     gfx_flip();
 
     for (int i = 0; i < 40; i++) {
@@ -362,7 +355,7 @@ void gdlg_boot_splash() {
         else if (i == 14) { splash_status("Loading your files..."); disk_load(); settings_load(); fat_mount(); cfg_init(); }
         else if (i == 30) splash_status("Starting the desktop...");
         int fw = (i + 1) * 402 / 40;
-        gfx_blend_gv(SP_TX + 2, SP_TY + 2, fw, 12, 0x9AD8FF, 0x2C7AD0, 250, 250, 4, 4);
+        gfx_blend_gv(SP_TX + 2, SP_TY + 2, fw, 12, 0xC8CDD4, 0x8A9098, 250, 250, 4, 4);
         gfx_blend(SP_TX + 3, SP_TY + 2, fw - 2, 5, 0xFFFFFF, 70);
         gfx_flip_rect(SP_TX, SP_TY, 406, 16);
         if (!skip) skip = splash_wait(4);

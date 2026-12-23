@@ -51,6 +51,7 @@ static inline void sh_outb(unsigned short port, unsigned char v) {
 // Action codes: 0..5 = text app number, 100+GA_* = pixel window, 200 restart, 201 shut down
 #define ACT_RESTART  200
 #define ACT_SHUTDOWN 201
+static int g_net_x = 0, g_net_w = 0;                   // where the network address in the top bar is (click it: Network window)
 
 static const char* const icon_label[ICON_COUNT] = {
     "Computer", "Notepad", "Files", "Calculator", "Terminal", "Snake", "Settings", "Paint", "Minesweeper", "Media Player",
@@ -388,6 +389,7 @@ static const char* app_title(int a) {
     case GA_CAL: return gapp_cal.title;
     case GA_TODO: return gapp_todo.title;
     case GA_PDF: return gapp_pdf.title;
+    case GA_NETMON: return gapp_netmon.title;
     case GA_TERMINAL: return gapp_terminal.title;
     case GA_SNAKE: return gapp_snake.title;
     case GA_SETTINGS: return gapp_settings.title;
@@ -601,7 +603,7 @@ static void dk_glyph(int k, int cx, int cy, unsigned int col) {      // quiet fl
 struct DdItem { const char* label; int action; };
 static const DdItem dd_file[] = { { "New note", 100 + GA_NOTEPAD }, { "Open Files", 100 + GA_EXPLORER }, { "Close window", ACT_CLOSE_FRONT }, { 0, 0 } };
 static const DdItem dd_view[] = { { "Refresh screen", ACT_REFRESH }, { 0, 0 } };
-static const DdItem dd_tools[] = { { "Terminal", 100 + GA_TERMINAL }, { "Assistant", 100 + GA_ASSIST }, { "Task Manager", 100 + GA_TASKMGR }, { "Settings", 100 + GA_CONTROL }, { 0, 0 } };
+static const DdItem dd_tools[] = { { "Terminal", 100 + GA_TERMINAL }, { "Assistant", 100 + GA_ASSIST }, { "Task Manager", 100 + GA_TASKMGR }, { "Network", 100 + GA_NETMON }, { "Settings", 100 + GA_CONTROL }, { 0, 0 } };
 static const DdItem* const dd_list[3] = { dd_file, dd_view, dd_tools };
 static const char* const dd_name[3] = { "File", "View", "Tools" };
 static const int dd_x[3] = { 76, 124, 180 };
@@ -686,11 +688,12 @@ static void draw_topbar() {
     char net[32] = "eth0 none";
     if (net_up()) { char ip[16]; net_ip_text(net_ip(), ip); int n = 0; const char* p = "eth0 "; while (*p) net[n++] = *p++; for (int i = 0; ip[i] && n < 30; i++) net[n++] = ip[i]; net[n] = 0; }
     else if (net_present()) { const char* p = "eth0 no link"; int n = 0; while (*p) { net[n] = *p++; n++; } net[n] = 0; }
+    if (net_killed()) { const char* p = "network OFF"; int n = 0; while (*p) net[n++] = *p++; net[n] = 0; }
     bool fw = net_present();
     int x = GFX_W - 18;
     x -= gfx_text_width(usr); gfx_text_bold(x, 12, usr, DK_TXT, -1); x -= 22;
     x -= gfx_text_width(clk); gfx_text_bold(x, 12, clk, 0xE6E9ED, -1); x -= 24;
-    x -= gfx_text_width(net); gfx_text(x, 12, net, DK_DIM, -1); x -= 24;
+    x -= gfx_text_width(net); gfx_text(x, 12, net, net_killed() ? 0xE07A6A : DK_DIM, -1); g_net_x = x - 6; g_net_w = gfx_text_width(net) + 12; x -= 24;
     x -= gfx_text_width("VPN OFF"); gfx_text(x, 12, "VPN OFF", 0x5F6872, -1); x -= 24;
     const char* fwt = fw ? "FIREWALL ON" : "FIREWALL n/a";
     x -= gfx_text_width(fwt); gfx_text(x, 12, fwt, fw ? DK_TXT : DK_DIM, -1);
@@ -935,6 +938,17 @@ void gfx_shell_main(Terminal& term) {
             update_hover(mx, my);
         } else if (c == 20) {
             gwin_release(mx, my);
+        } else if (c == 21) {
+            action = 100 + GA_TERMINAL;                                       // Ctrl+Alt+T
+        } else if (c == 22) {                                                 // Ctrl+Alt+M
+            if (g_menu) { g_menu = false; damage_menu(); } else { g_menu = true; g_msel = 0; damage_menu(); }
+        } else if (c == 23) {                                                 // Alt+F4
+            for (int i = 0, n = gwin_count(); i < n; i++) if (gwin_is_front(i)) { gwin_close(gwin_app_at(i)); break; }
+            gwin_damage_all();
+        } else if (c == 5 && my < BAR_H && g_net_w > 0 && mx >= g_net_x && mx < g_net_x + g_net_w) {   // the network address in the top bar
+            if (g_menu) { g_menu = false; damage_menu(); }
+            if (g_dd >= 0) { dd_damage(); g_dd = -1; }
+            action = 100 + GA_NETMON;
         } else if (c == 5 && gfx_dark && (g_dd >= 0 || dd_title_at(mx, my) >= 0)) {
             int it = dd_item_at(mx, my), d = dd_title_at(mx, my), old = g_dd;
             if (g_dd >= 0 && it >= 0) { action = dd_list[g_dd][it].action; }
@@ -1022,7 +1036,7 @@ void gfx_shell_main(Terminal& term) {
             if (action < 100 || action >= 200) request_full_repaint();   // text apps and dialogs paint over the whole screen
         }
         if (gfx_dark) {                                    // keep the dock (open windows) and the top bar (network) up to date
-            static unsigned int dsig = 0, tsig = 0; unsigned int ds = 7, ts = net_up() ? net_ip() | 1u : (net_present() ? 2u : 0u);
+            static unsigned int dsig = 0, tsig = 0; unsigned int ds = 7, ts = (net_up() ? net_ip() | 1u : (net_present() ? 2u : 0u)) ^ (net_killed() ? 0x80000000u : 0u);
             for (int i = 0, n = gwin_count(); i < n; i++) ds = ds * 31 + (unsigned)gwin_app_at(i) * 3 + (gwin_is_front(i) ? 1u : 0u);
             if (ds != dsig) { dsig = ds; gwin_damage_rect(0, BAR_H, DOCK_W, GFX_HT - BAR_H); }
             if (ts != tsig) { tsig = ts; gwin_damage_rect(0, 0, GFX_W, BAR_H); }

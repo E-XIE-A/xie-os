@@ -307,6 +307,16 @@ void mouse_apply(int dx, int dy, bool left) {          // dx right, dy UP; used 
     mouse_prev_left = left;
 }
 
+// The pointer moved by the keyboard (Alt+arrows): dx right, dy down, in pixels. Works with or without a mouse.
+void pointer_nudge(int dx, int dy) {
+    int nx = mouse_x + dx, ny = mouse_y + dy;
+    if (nx < 0) nx = 0;
+    if (nx > mouse_max_x) nx = mouse_max_x;
+    if (ny < 0) ny = 0;
+    if (ny > mouse_max_y) ny = mouse_max_y;
+    if (nx != mouse_x || ny != mouse_y) { mouse_x = nx; mouse_y = ny; mouse_moved = true; }
+}
+
 extern "C" void mouse_handler() {
     unsigned char status = inb(0x64);
     if ((status & 0x01) && (status & 0x20)) {
@@ -621,6 +631,11 @@ char read_key_raw() {
             extended = false;
             if (scancode == 0x1D) { ctrl_held = true; }
             if (scancode == 0x9D) { ctrl_held = false; }
+            if (alt_held && (scancode == 0x48 || scancode == 0x50 || scancode == 0x4B || scancode == 0x4D)) {     // Alt+arrows move the pointer (add Ctrl for big steps)
+                int st = ctrl_held ? 80 : 16;
+                pointer_nudge(scancode == 0x4B ? -st : (scancode == 0x4D ? st : 0), scancode == 0x48 ? -st : (scancode == 0x50 ? st : 0));
+                continue;
+            }
             if (scancode == 0x48) {
                 return 1;
             }
@@ -663,6 +678,15 @@ char read_key_raw() {
             alt_held = true;
         } else if (scancode == 0xB8) {
             alt_held = false;
+        } else if (scancode == 0x1C && alt_held) {          // Alt+Enter = click at the pointer
+            mouse_apply(0, 0, true);
+            mouse_apply(0, 0, false);
+        } else if (scancode == 0x14 && alt_held && ctrl_held) {
+            return 21;                          // Ctrl+Alt+T: open the Terminal
+        } else if (scancode == 0x32 && alt_held && ctrl_held) {
+            return 22;                          // Ctrl+Alt+M: open or close the XIE menu
+        } else if (scancode == 0x3E && alt_held) {
+            return 23;                          // Alt+F4: close the front window
         } else if (scancode == 0x0F && alt_held) {
             gwin_cycle();                       // Alt+Tab; 7 = "wake up and repaint"
             return 7;
@@ -3001,6 +3025,7 @@ void run_command(Terminal& term, const char* command) {
         term.print(" ls touch write append edit cat rm save load disk\n");
         term.print(" cp <a> <b>   mv <a> <b>   find <text>   wc <file>\n");
         term.print(" net   ping <host>   nslookup <name>   httpget <host> <path> [port]\n");
+        term.print(" netlog   (who XIE talked to)   netblock on / off   (cut the network)\n");
         term.print(" programs run <name>   tasks spawn <name> kill <name>\n");
         term.print(" beep beep <hz> tune sound on/off sound mouse reboot\n");
         term.print(" passwd   (change your log-on password)\n");
@@ -3344,6 +3369,7 @@ void run_command(Terminal& term, const char* command) {
         char hb[700];
         usb_report(hb, sizeof(hb));
         term.print("XIE hardware report (send this if something does not work):\n");
+        term.print("XIE build: uapp48 (CPU speed asks the CPU first)\n");
         term.print(hb);
         char hb2[500]; ahci_report(hb2, sizeof(hb2)); term.print(hb2);
         char hb3[300]; nvme_report(hb3, sizeof(hb3)); term.print(hb3);
@@ -4138,13 +4164,13 @@ void run_notes(Terminal& term) {
     }
 }
 
-const int NUM_COMMANDS = 50;
+const int NUM_COMMANDS = 52;
 const char* command_names[NUM_COMMANDS] = {
     "help", "clear", "about", "hi", "credits", "uptime", "ticks", "green", "echo",
     "mem", "alloc", "free", "memtest", "history", "calc", "ls", "touch", "write",
     "append", "edit", "cat", "rm", "save", "load", "disk", "programs", "run",
     "tasks", "spawn", "kill", "beep", "tune", "sound", "mouse", "reboot",
-    "cp", "mv", "find", "wc", "cryptotest", "security", "lock", "unlock", "passwd", "driveenc", "install", "net", "ping", "nslookup", "httpget"
+    "cp", "mv", "find", "wc", "cryptotest", "security", "lock", "unlock", "passwd", "driveenc", "install", "net", "ping", "nslookup", "httpget", "netlog", "netblock"
 };
 
 void print_prompt(Terminal& term);                  // (below, next to run_shell)

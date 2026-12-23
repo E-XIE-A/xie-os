@@ -43,6 +43,21 @@ static void say(const char* s) {
 static void sayn(u64 v) { char t[24]; int n = 0; if (!v) t[n++] = '0'; while (v) { t[n++] = '0' + v % 10; v /= 10; } char o[25]; int k = 0; while (n) o[k++] = t[--n]; o[k] = 0; say(o); }
 static void sayh(u64 v) { const char* h = "0123456789ABCDEF"; char o[19]; o[0]='0'; o[1]='x'; for (int i = 0; i < 16; i++) o[2+i] = h[(v >> (60 - i*4)) & 15]; o[18]=0; say(o); }
 static void hang(const char* why) { say("\nXIE loader stopped: "); say(why); say("\n"); for (;;) __asm__ volatile ("hlt"); }
+// A plain start-up picture: black screen with a big XIE in grey (grey looks the same in either pixel order). Drawn right before the
+// kernel takes over, so the screen is not left showing loader text while the kernel starts. Put a file \XIE\verbose.txt on the stick to
+// skip it and keep the loader text (useful when something does not start).
+static void splash(u64 lfb, u32 pitch, u32 w, u32 h) {
+    volatile u32* base = (volatile u32*)lfb; u32 ps = pitch / 4;
+    for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) base[y * ps + x] = 0x00101010;
+    static const u8 glyph[3][7] = { { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 }, { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F }, { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F } };
+    u32 s = h / 36; if (s < 4) s = 4;
+    u32 x0 = (w - 17 * s) / 2, y0 = (h - 7 * s) / 2 - 2 * s;
+    for (int g = 0; g < 3; g++) for (int r = 0; r < 7; r++) for (int c = 0; c < 5; c++)
+        if (glyph[g][r] & (0x10 >> c))
+            for (u32 dy = 0; dy < s; dy++) for (u32 dx = 0; dx < s; dx++) base[(y0 + r * s + dy) * ps + x0 + (g * 6 + c) * s + dx] = 0x00D0D0D0;
+    u32 by = y0 + 7 * s + 3 * s, bw = 17 * s;                                    // a thin line under the letters
+    for (u32 dy = 0; dy < 3; dy++) for (u32 dx = 0; dx < bw; dx++) base[(by + dy) * ps + x0 + dx] = 0x00606060;
+}
 
 static EFI_STATUS read_file(void* root, const char* name, void* buf, UINTN max, UINTN* got) {
     CHAR16 w[40]; int i = 0; for (; name[i] && i < 38; i++) w[i] = (u8)name[i]; w[i] = 0;
@@ -135,6 +150,7 @@ EFI_STATUS efi_main(HANDLE image, SYSTAB* st) {
     say("screen "); sayn(gop->mode->info->hres); say("x"); sayn(gop->mode->info->vres); say("\n");
     say("screen memory at "); sayh(lfb); say(lfb >= 0x100000000ULL ? " (above 4 GB)\n" : "\n");
     if (warn) { say("note: the firmware did not give us the usual low memory ("); sayn(warn); say("). Trying anyway.\n"); ((EFI_STATUS(*)(UINTN))BS[28])(4000000); }
+    if (!warn) { u8 vtmp[16]; UINTN vlen = 0; if (read_file(root, "XIE\\verbose.txt", vtmp, 16, &vlen)) splash(lfb, pitch, (u32)gop->mode->info->hres, (u32)gop->mode->info->vres); }
     // 3. the trampoline page and its parameters
     u64 t = 0xFFFFFFFF; if (alloc(1, 2, 1, &t)) hang("out of memory (trampoline)");
     u8* tp = (u8*)t; for (int i = 0; i < 4096; i++) tp[i] = 0;

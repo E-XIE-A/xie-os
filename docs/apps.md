@@ -23,4 +23,15 @@ Keys below come from the app sources and the in-OS Help.
 
 General: Esc closes menus and dialogs, arrows move in lists, Enter opens/confirms.
 
+Without a mouse (works with the built-in keyboard and a USB keyboard):
+
+| Keys | What it does |
+|---|---|
+| Alt + arrow keys | move the pointer (add Ctrl for bigger steps) |
+| Alt + Enter | click at the pointer |
+| Ctrl + Alt + T | open the Terminal |
+| Ctrl + Alt + M | open or close the XIE menu (then arrows and Enter) |
+| Alt + Tab | bring the next window to the front |
+| Alt + F4 | close the front window |
+
 Notes: Terminal, Snake and the older Notes/Files/Settings are the original text-mode apps running in windows (`gapp_textwin.cpp`); the newer Files, Notepad and Settings apps replace them in daily use. I did not run every app to confirm each key; check the source `gapp_*.cpp` if one differs.

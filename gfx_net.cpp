@@ -464,7 +464,7 @@ static void icmp_rx(u32 src, const u8* p, int len, bool unicast) {
     }
 }
 
-int net_ping(u32 ip, u32 timeout) {
+static int net_ping_raw(u32 ip, u32 timeout) {
     if (!net_up()) return -1;
     u32 end = ticks + timeout;
     if (!arp_wait(ip, timeout)) return -1;
@@ -666,7 +666,7 @@ static bool name_ok(const char* n, int* len_out) {              // letters, digi
 }
 static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
-bool dns_resolve(const char* name, u32* out) {
+static bool dns_resolve_raw(const char* name, u32* out) {
 #ifdef XIE_TEST_DNS
     // TEST BUILDS ONLY (build.sh with KERNEL_EXTRA=-DXIE_TEST_DNS): names ending in ".test" go to the test machine 10.0.2.2
     { int l = 0; while (name[l]) l++; if (l > 5 && name[l-5]=='.' && name[l-4]=='t' && name[l-3]=='e' && name[l-2]=='s' && name[l-1]=='t') { *out = 0x0A000202u; return true; } }
@@ -718,6 +718,144 @@ bool dns_resolve(const char* name, u32* out) {
     return false;
 }
 
+
+// =====================================================================================================================
+// 6b. Connection log + outbound rules ("what is XIE talking to?")
+// Every name lookup, ping and TCP connection is written down (who asked, where to, how many bytes, how it ended).
+// The newest NLOG_N entries are kept; the Terminal commands "netlog" and "netblock" show and control them.
+// Rules (always on):
+//   * The kill switch ("netblock on") refuses every new lookup, ping and connection and cuts the open ones.
+//   * Web pages can never reach your own network: when the Browser asks for a private, local or reserved address
+//     (10.x, 172.16-31.x, 192.168.x, 127.x, 169.254.x, 0.x, 224 and up), the connection is refused. A web site whose name
+//     resolves to such an address is refused too (this stops "DNS rebinding" attacks on your router).
+//   * There are still no listening sockets: nobody can connect to XIE.
+// =====================================================================================================================
+#define NLOG_N 48
+enum { NK_DNS = 1, NK_TCP = 2, NK_PING = 3, NK_NOTE = 4 };
+enum { NS_OPEN = 0, NS_DONE = 1, NS_REFUSED = 2, NS_FAILED = 3 };
+struct NetLogE { u32 seq, t, ip, in_b, out_b, dur; u16 port; u8 kind, state; char who[10]; char host[44]; };
+static NetLogE nlog[NLOG_N];
+static u32 nlog_seq = 0;
+static const char* cur_who = "system";
+static char cur_host[44];
+static u32 cur_host_ip = 0;
+static bool kill_on = false;
+static const char* block_why = "";
+
+static void scpy(char* d, const char* s, int cap) { int i = 0; while (s && s[i] && i < cap - 1) { d[i] = s[i]; i++; } d[i] = 0; }
+void net_set_caller(const char* who) { cur_who = (who && who[0]) ? who : "system"; }
+static bool who_is(const char* w) { int i = 0; while (cur_who[i] && cur_who[i] == w[i]) i++; return cur_who[i] == 0 && w[i] == 0; }
+static NetLogE* nlog_new(u8 kind, u32 ip, u32 port, u8 state, const char* host) {
+    NetLogE* e = &nlog[++nlog_seq % NLOG_N];
+    memset(e, 0, sizeof(*e));
+    e->seq = nlog_seq; e->t = ticks; e->ip = ip; e->port = (u16)port; e->kind = kind; e->state = state;
+    scpy(e->who, cur_who, sizeof(e->who));
+    if (host && host[0]) scpy(e->host, host, sizeof(e->host));
+    return e;
+}
+static NetLogE* nlog_find(u32 seq) { if (seq == 0) return 0; NetLogE* e = &nlog[seq % NLOG_N]; return e->seq == seq ? e : 0; }
+static void nlog_end(u32 seq, u8 state) { NetLogE* e = nlog_find(seq); if (e && e->state == NS_OPEN) { e->state = state; e->dur = ticks - e->t; } }
+static void host_note(const char* host, u32 ip) { scpy(cur_host, host, sizeof(cur_host)); cur_host_ip = ip; }
+const char* net_block_reason() { return block_why; }
+bool net_killed() { return kill_on; }
+
+// addresses a web page must never reach: your own network, this machine, multicast and reserved ranges
+static bool addr_special(u32 ip) {
+    u32 a = ip >> 24, b = (ip >> 16) & 255;
+    if (a == 0 || a == 10 || a == 127 || a >= 224) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 169 && b == 254) return true;
+    if (a == 100 && b >= 64 && b <= 127) return true;         // carrier-grade NAT range (shared ISP addresses)
+    return false;
+}
+static bool rule_refuses(u32 ip) {                            // true = refuse, and block_why says why
+#ifndef XIE_TEST_DNS                                          // test builds talk to the test machine 10.0.2.2 from the Browser
+    if (who_is("Browser") && addr_special(ip)) { block_why = "web pages may not reach private, local or reserved addresses"; return true; }
+#endif
+    return false;
+}
+
+
+// the public versions: kill switch, rules and the log around the real lookups
+bool dns_resolve(const char* name, u32* out) {
+    u32 lit;
+    if (name && net_parse_ip(name, &lit)) { *out = lit; return true; }          // an address, not a name: nothing to look up
+    if (kill_on) { block_why = "the network is switched off (netblock off turns it on)"; nlog_new(NK_DNS, 0, 53, NS_REFUSED, name); return false; }
+    u32 t0 = ticks;
+    bool ok = dns_resolve_raw(name, out);
+    NetLogE* e = nlog_new(NK_DNS, ok ? *out : 0, 53, ok ? NS_DONE : NS_FAILED, name);
+    e->dur = ticks - t0;
+    if (ok && rule_refuses(*out)) { e->state = NS_REFUSED; *out = 0; return false; }      // DNS rebinding: a public name that points into your network
+    if (ok) host_note(name, *out);
+    return ok;
+}
+int net_ping(u32 ip, u32 timeout) {
+    if (kill_on) { block_why = "the network is switched off (netblock off turns it on)"; nlog_new(NK_PING, ip, 0, NS_REFUSED, 0); return -1; }
+    u32 t0 = ticks;
+    int r = net_ping_raw(ip, timeout);
+    NetLogE* e = nlog_new(NK_PING, ip, 0, r >= 0 ? NS_DONE : NS_FAILED, 0);
+    e->dur = ticks - t0;
+    return r;
+}
+
+
+// for the Network window: entry number i counted from the newest (0 = newest). Returns false when there is no such entry.
+bool net_log_get(int i, NetLogView* v) {
+    if (i < 0 || (u32)i >= nlog_seq || i >= NLOG_N) return false;
+    NetLogE* e = nlog_find(nlog_seq - (u32)i);
+    if (!e) return false;
+    scpy(v->who, e->who, sizeof(v->who));
+    v->what = e->kind; v->state = e->state; v->ago = (ticks - e->t) / 100; v->in_b = e->in_b; v->out_b = e->out_b; v->port = e->port;
+    char* d = v->dest; d[0] = 0;
+    if (e->host[0]) lcat(d, 44, e->host);
+    if (e->ip) {
+        char ip[16]; net_ip_text(e->ip, ip);
+        bool same = true; for (int k = 0; same && (ip[k] || e->host[k]); k++) if (ip[k] != e->host[k]) same = false;
+        if (!same) { if (e->host[0]) lcat(d, 44, " ("); lcat(d, 44, ip); if (e->host[0]) lcat(d, 44, ")"); }
+        else if (!e->host[0]) lcat(d, 44, ip);
+    }
+    if (e->kind == NK_TCP && e->port) { lcat(d, 44, ":"); lcat_num(d, 44, e->port); }
+    return true;
+}
+
+// "netlog": the newest entries, newest last
+static void netlog_print(void (*out)(const char*)) {
+    out("Time     Who      What  Destination                   In/Out       Result\n");
+    u32 first = nlog_seq > NLOG_N ? nlog_seq - NLOG_N + 1 : 1;
+    int shown = 0;
+    for (u32 q = first; q <= nlog_seq; q++) {
+        NetLogE* e = nlog_find(q); if (!e) continue;
+        char l[128]; l[0] = 0;
+        u32 ago = (ticks - e->t) / 100;
+        char tb[12]; tb[0] = 0; lcat_num(tb, 12, ago); lcat(tb, 12, "s ago");
+        lcat(l, 128, tb); while (slen(l) < 9) lcat(l, 128, " ");
+        lcat(l, 128, e->who); while (slen(l) < 18) lcat(l, 128, " ");
+        lcat(l, 128, e->kind == NK_DNS ? "DNS   " : e->kind == NK_PING ? "PING  " : e->kind == NK_NOTE ? "NOTE  " : "TCP   ");
+        char dst[60]; dst[0] = 0;
+        if (e->host[0]) lcat(dst, 60, e->host);
+        if (e->ip) {
+            char ip[16]; net_ip_text(e->ip, ip);
+            bool same = true; for (int k = 0; same && (ip[k] || e->host[k]); k++) if (ip[k] != e->host[k]) same = false;
+            if (!same) { if (e->host[0]) lcat(dst, 60, " ("); lcat(dst, 60, ip); if (e->host[0]) lcat(dst, 60, ")"); }
+            else if (!e->host[0]) lcat(dst, 60, ip);
+        }
+        if (e->kind == NK_TCP && e->port) { lcat(dst, 60, ":"); lcat_num(dst, 60, e->port); }
+        if (slen(dst) > 29) { dst[28] = '~'; dst[29] = 0; }
+        while (slen(dst) < 30) lcat(dst, 60, " ");
+        lcat(l, 128, dst);
+        char by[24]; by[0] = 0;
+        if (e->kind == NK_TCP && e->port) { lcat_num(by, 24, e->in_b); lcat(by, 24, "/"); lcat_num(by, 24, e->out_b); }
+        while (slen(by) < 13) lcat(by, 24, " ");
+        lcat(l, 128, by);
+        lcat(l, 128, e->state == NS_OPEN ? "open" : e->state == NS_DONE ? "done" : e->state == NS_REFUSED ? "REFUSED" : "failed");
+        lcat(l, 128, "\n");
+        out(l); shown++;
+    }
+    if (!shown) out("(nothing yet: XIE has not talked to anyone since it started)\n");
+    out(kill_on ? "The network is switched OFF (netblock off turns it on).\n" : "The network is on. \"netblock on\" cuts it at once.\n");
+}
+
 // =====================================================================================================================
 // 7. TCP client
 // =====================================================================================================================
@@ -739,9 +877,18 @@ struct Tcp {
     u32 sent_off, tx_len, rx_start, rx_len;               // tx buffer: tx_len bytes, the first sent_off of them already sent
     u32 rtx_at, dead_at, opened_at;
     u8 *tx, *rx;
+    u32 logseq;                                           // this connection's entry in the connection log (0 = none)
 };
 static Tcp conns[TCP_MAX];
 static u16 tcp_gen = 0;
+
+void net_kill(bool on) {
+    if (on == kill_on) return;
+    kill_on = on;
+    if (on) { for (int i = 0; i < TCP_MAX; i++) if (conns[i].used && conns[i].state != S_CLOSED) { nlog_end(conns[i].logseq, NS_FAILED); conns[i].state = S_CLOSED; conns[i].err = 1; conns[i].rtx_armed = false; } }
+    NetLogE* e = nlog_new(NK_NOTE, 0, 0, NS_DONE, on ? "network switched OFF" : "network switched ON");
+    (void)e;
+}
 
 static bool seq_le(u32 a, u32 b) { return (int)(b - a) >= 0; }   // sequence numbers wrap around, so compare via subtraction
 
@@ -792,6 +939,7 @@ static void tcp_free_if_done(Tcp* c) {
 }
 static void tcp_abort(Tcp* c, bool send_rst) {
     if (send_rst && c->state != S_CLOSED && c->state != S_SYN_SENT) tcp_seg(c, F_RST | F_ACK, c->snd_nxt, 0, 0);
+    nlog_end(c->logseq, NS_FAILED);
     c->state = S_CLOSED; c->err = 1; c->rtx_armed = false;
 }
 
@@ -907,6 +1055,7 @@ static void tcp_rx(u32 src, u32 dst, const u8* p, int len) {
                 if (take > space) { take = space; fin_ok = false; }
                 for (u32 i = 0; i < take; i++) c->rx[(c->rx_start + c->rx_len + i) % RXB] = data[d + i];
                 c->rx_len += take; c->rcv_nxt += take;
+                { NetLogE* le = nlog_find(c->logseq); if (le) le->in_b += take; }
             }
             if ((u32)d + take < (u32)dlen) fin_ok = false;
         }
@@ -933,6 +1082,9 @@ static Tcp* tcp_get(int h) {
 
 int tcp_open(u32 ip, u32 port) {
     if (!net_up() || port == 0 || port > 65535) return -1;
+    const char* hn = (ip == cur_host_ip) ? cur_host : 0;
+    if (kill_on) { block_why = "the network is switched off (netblock off turns it on)"; nlog_new(NK_TCP, ip, port, NS_REFUSED, hn); return -1; }
+    if (ip == 0 || ip == 0xFFFFFFFFu || rule_refuses(ip)) { if (ip == 0 || ip == 0xFFFFFFFFu) block_why = "bad address"; nlog_new(NK_TCP, ip, port, NS_REFUSED, hn); return -1; }
     Tcp* c = 0; int idx = -1;
     for (int i = 0; i < TCP_MAX; i++) if (!conns[i].used) { c = &conns[i]; idx = i; break; }
     if (!c) return -1;
@@ -951,6 +1103,7 @@ int tcp_open(u32 ip, u32 port) {
     c->iss = net_rand();                                         // random start sequence number (hard to guess for attackers)
     c->snd_una = c->iss; c->snd_nxt = c->iss + 1;
     c->opened_at = ticks; c->retries = 0;
+    c->logseq = nlog_new(NK_TCP, ip, port, NS_OPEN, hn)->seq;
     if (tcp_seg(c, F_SYN, c->iss, 0, 0)) tcp_arm(c);
     else { c->rtx_armed = true; c->rtx_at = ticks + 10; }       // ARP answer missing: the timer retries very soon
     return (int)(((u32)c->gen << 2) | (u32)idx);
@@ -982,7 +1135,7 @@ int tcp_write(int h, const void* data, int len) {
     if (c->fin_queued) return -1;
     u32 room = TXB - c->tx_len;
     u32 n = (u32)len < room ? (u32)len : room;
-    if (n) { memcpy(c->tx + c->tx_len, data, n); c->tx_len += n; tcp_output(c); }
+    if (n) { memcpy(c->tx + c->tx_len, data, n); c->tx_len += n; tcp_output(c); NetLogE* le = nlog_find(c->logseq); if (le) le->out_b += n; }
     return (int)n;
 }
 
@@ -1006,6 +1159,7 @@ void tcp_close(int h) {
     Tcp* c = tcp_get(h);
     if (!c) return;
     c->user_closed = 1; c->rx_len = 0;
+    nlog_end(c->logseq, c->state == S_SYN_SENT ? NS_FAILED : NS_DONE);
     if (c->state == S_SYN_SENT) { c->state = S_CLOSED; c->rtx_armed = false; }
     else if (c->state == S_EST) { c->state = S_FIN1; c->fin_queued = 1; c->dead_at = ticks + 2000; }
     else if (c->state == S_CLOSE_WAIT) { c->state = S_LAST_ACK; c->fin_queued = 1; c->dead_at = ticks + 2000; }
@@ -1031,6 +1185,7 @@ int net_fetch_http_port(const char* host, const char* path, u32 port, char* buf,
     if (!net_wait_up(500)) return -1;
     u32 ip;
     if (!dns_resolve(host, &ip)) return -2;
+    host_note(host, ip);
     int h = tcp_open(ip, port);
     if (h < 0) return -3;
     if (!tcp_wait_open(h, 800)) { tcp_close(h); return -3; }
@@ -1088,6 +1243,7 @@ int net_fetch_https_port(const char* host, const char* path, u32 port, char* buf
     if (!net_wait_up(500)) return -1;
     u32 ip;
     if (!dns_resolve(host, &ip)) return -2;
+    host_note(host, ip);
     int h = tcp_open(ip, port);
     if (h < 0) return -3;
     if (!tcp_wait_open(h, 800)) { tcp_close(h); return -3; }
@@ -1221,7 +1377,14 @@ static void print_head(const char* s, int total, void (*out)(const char*)) {
     }
 }
 
+static bool net_command_inner(const char* cmd, void (*out)(const char*));
 bool net_command(const char* cmd, void (*out)(const char*)) {
+    const char* old = cur_who; cur_who = "Terminal";
+    bool r = net_command_inner(cmd, out);
+    cur_who = old;
+    return r;
+}
+static bool net_command_inner(const char* cmd, void (*out)(const char*)) {
     char w[4][64];
     int n = split_words(cmd, w);
     if (n == 0) return false;
@@ -1237,6 +1400,21 @@ bool net_command(const char* cmd, void (*out)(const char*)) {
             dbg_drop_every = v; out("ok\n"); return true;
         }
         cmd_status(out, n >= 2 ? w[1] : 0);
+        return true;
+    }
+#ifdef XIE_TEST_NETRULES
+    if (word_is(w[0], "asbrowser") && n >= 3) {                  // TEST BUILD ONLY: asbrowser tcp <ip> | asbrowser dns <name>  (acts as the Browser)
+        const char* old = cur_who; cur_who = "Browser"; u32 ip = 0;
+        if (word_is(w[1], "tcp")) { if (net_parse_ip(w[2], &ip)) { int h = tcp_open(ip, 80); out(h < 0 ? "tcp_open refused\n" : "tcp_open allowed\n"); if (h >= 0) tcp_close(h); } }
+        else if (word_is(w[1], "dns")) { out(dns_resolve(w[2], &ip) ? "dns allowed\n" : "dns refused\n"); }
+        cur_who = old; return true;
+    }
+#endif
+    if (word_is(w[0], "netlog")) { netlog_print(out); return true; }
+    if (word_is(w[0], "netblock")) {                                // netblock on | off: the kill switch
+        if (n >= 2 && word_is(w[1], "on")) { net_kill(true); out("Network switched OFF. Nothing can connect out until you type: netblock off\n"); }
+        else if (n >= 2 && word_is(w[1], "off")) { net_kill(false); out("Network switched ON.\n"); }
+        else out(kill_on ? "The network is switched OFF. Type: netblock off\n" : "The network is on. Type: netblock on to cut it.\n");
         return true;
     }
     if (word_is(w[0], "ping")) {

@@ -11,6 +11,8 @@ extern void mouse_apply(int dx, int dy, bool left);     // kernel.cpp: dx right,
 // ---------------------------------------------------------------------------------------------------------------
 // small helpers
 // ---------------------------------------------------------------------------------------------------------------
+static inline void io_out8(u16 port, u8 v) { asm volatile ("outb %0, %1" : : "a"(v), "Nd"(port)); }
+static inline u8   io_in8(u16 port) { u8 v; asm volatile ("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void io_out32(u16 port, u32 v) { asm volatile ("outl %0, %1" : : "a"(v), "Nd"(port)); }
 static inline u32  io_in32(u16 port) { u32 v; asm volatile ("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static u32 pci_rd(u32 b, u32 d, u32 f, u32 off) { io_out32(0xCF8, 0x80000000u | (b << 16) | (d << 11) | (f << 8) | (off & 0xFC)); return io_in32(0xCFC); }
@@ -21,14 +23,56 @@ extern volatile unsigned int ticks;                         // kernel.cpp: goes 
 void* kmalloc(unsigned int size);                           // kernel.cpp: memory from the kernel heap
 static u32 g_ms = 5000000;                                  // CPU cycles in one millisecond (measured by measure_ms; 5 million = safe guess for a 5 GHz CPU)
 #define TSC_MS ((u64)g_ms)
-// Counts how many CPU cycles pass in two timer ticks (20 ms). USB devices need waits that are really as long as they say.
-static void measure_ms() {
+static u32 g_ms_cpuid = 0;                                          // what the CPU itself says (CPUID), cycles per ms; 0 = the CPU does not say
+static u32 g_ms_ticks = 0;                                          // what the timer-tick method measured (shown in hwinfo so the two can be compared)
+// Method 1: counts CPU cycles during 10 ms of the PC's timer chip (PIT channel 2), read by polling. It does not need interrupts, so it
+// stays right on laptops where the tick count runs differently. Returns cycles per millisecond, or 0 when the chip does not answer.
+static u32 pit_measure_once() {
+    u8 old = io_in8(0x61);
+    io_out8(0x61, (old & 0xFC) | 1);                                  // gate on, speaker off
+    io_out8(0x43, 0xB0);                                              // channel 2, low+high byte, mode 0 (counts down once, then OUT goes high)
+    io_out8(0x42, 0x9C); io_out8(0x42, 0x2E);                         // 0x2E9C = 11932 steps of 838 ns = 10 ms
+    u64 a = tsc(), guard = a + 400000000ull;
+    while (!(io_in8(0x61) & 0x20)) if (tsc() > guard) { io_out8(0x61, old); return 0; }
+    u64 b = tsc();
+    io_out8(0x61, old);
+    return (u32)((b - a) / 10);
+}
+// Method 2 (the old one): counts CPU cycles in two kernel timer ticks (20 ms).
+static u32 tick_measure() {
     u64 guard = tsc() + 400000000ull;
-    u32 t = ticks; while (ticks == t) if (tsc() > guard) return;      // wait for the start of a tick (give up if the timer does not run)
+    u32 t = ticks; while (ticks == t) if (tsc() > guard) return 0;    // wait for the start of a tick (give up if the timer does not run)
     u64 a = tsc(); t = ticks; guard = a + 400000000ull;
-    while (ticks - t < 2) if (tsc() > guard) return;
-    u32 d = (u32)(tsc() - a) / 20;                                    // (fits in 32 bits up to a 200 GHz CPU)
-    if (d >= 100000) g_ms = d;
+    while (ticks - t < 2) if (tsc() > guard) return 0;
+    return (u32)(tsc() - a) / 20;                                     // (fits in 32 bits up to a 200 GHz CPU)
+}
+// Method 3: ask the CPU. CPUID leaf 0x15 gives the crystal clock and the ratio to the TSC; leaf 0x16 gives the base speed in MHz.
+// Returns cycles per millisecond, or 0 when the CPU does not say. (Real laptops: both timer methods above can be wrong, this one is the chip's own answer.)
+static u32 cpuid_measure() {
+    u32 a, b, c, d;
+    asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    u32 maxleaf = a;
+    if (maxleaf >= 0x15) {
+        asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x15));
+        if (a != 0 && b != 0 && c != 0) {                             // TSC Hz = crystal Hz * numerator / denominator
+            u64 hz = (u64)c * b / a;
+            return (u32)(hz / 1000);
+        }
+    }
+    if (maxleaf >= 0x16) {
+        asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x16));
+        if ((a & 0xFFFF) != 0) return (u32)(a & 0xFFFF) * 1000;       // base MHz * 1000 = cycles per ms (the TSC runs at the base speed)
+    }
+    return 0;
+}
+static void measure_ms() {
+    g_ms_ticks = tick_measure();
+    g_ms_cpuid = cpuid_measure();
+    if (g_ms_cpuid >= 500000 && g_ms_cpuid <= 8000000) { g_ms = g_ms_cpuid; return; }   // the chip's own answer wins when believable
+    u32 best = 0;                                                     // an interruption only makes a run look slower, so the biggest of 5 is the truth
+    for (int i = 0; i < 5; i++) { u32 v = pit_measure_once(); if (v > best) best = v; }
+    if (best >= 500000 && best <= 8000000) { g_ms = best; return; }   // 0.5 to 8 GHz: believable
+    if (g_ms_ticks >= 100000) g_ms = g_ms_ticks;                      // chip did not answer: use the tick method
 }
 static void wait_ms(u32 ms) { u64 end = tsc() + (u64)ms * g_ms; while (tsc() < end) { } }
 
@@ -668,7 +712,7 @@ int usb_report(char* out, int max) {
     if (!g_ok) { cat(out, n, max, g_nctrl ? "USB: controller found, but no keyboard, mouse or flash drive on it. " : "USB: no xHCI controller started. "); cat(out, n, max, g_note); cat(out, n, max, "\n"); return n; }
     cat(out, n, max, "USB xHCI "); cat_num(out, n, max, g_vendor, 16); cat(out, n, max, ":"); cat_num(out, n, max, g_device, 16);
     cat(out, n, max, " ports "); cat_num(out, n, max, g_maxports); cat(out, n, max, ", devices "); cat_num(out, n, max, g_nports_dev); cat(out, n, max, ", hubs "); cat_num(out, n, max, g_nhubs);
-    cat(out, n, max, ", controllers tried "); cat_num(out, n, max, g_nctrl); cat(out, n, max, ", CPU "); cat_num(out, n, max, g_ms / 1000); cat(out, n, max, " MHz\n");
+    cat(out, n, max, ", controllers tried "); cat_num(out, n, max, g_nctrl); cat(out, n, max, ", CPU "); cat_num(out, n, max, g_ms / 1000); cat(out, n, max, " MHz (CPUID says "); cat_num(out, n, max, g_ms_cpuid / 1000); cat(out, n, max, ", tick check "); cat_num(out, n, max, g_ms_ticks / 1000); cat(out, n, max, ")\n");
     cat(out, n, max, g_kbd ? " keyboard: yes\n" : " keyboard: none\n");
     cat(out, n, max, g_mouse ? " mouse: yes\n" : " mouse: none\n");
     if (usb_msc_present()) { cat(out, n, max, " flash drive: "); cat_num(out, n, max, g_msc_blocks / 2048); cat(out, n, max, " MB, system partition "); cat(out, n, max, g_sys_start ? "yes" : "NO"); cat(out, n, max, ", data partition "); cat(out, n, max, g_data_start ? "yes\n" : "NO\n"); }

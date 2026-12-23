@@ -247,3 +247,6 @@ only places that touch app memory on purpose are the system calls of terminal pr
 they switch SMAP off for the length of the call (the AC flag, `stac`/`clac`) and `smap_close()` switches it on again,
 also when a program is stopped in the middle of a call. All GUI app system calls reach the app through the kernel's own
 mapping and run with SMAP on. Needs a CPU with SMAP (QEMU: `-cpu max`).
+
+## Connection log, kill switch and outbound rules (December 2026)
+`netlog` shows every lookup, ping and connection (who, where, bytes, result); `netblock on` is a kill switch; web pages are refused private, local and reserved addresses, and names that resolve into your network. Details and tests: `docs/network.md`.

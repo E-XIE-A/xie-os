@@ -313,7 +313,16 @@ const char* web_error_text(int c) {
 //   4. 301/302/303/307/308: put the Location header into redirect_to and return WEB_REDIRECT (web_fetch checks web_redirect_ok and counts hops).
 //   5. Return the body in memory from web_alloc(), with a 0 byte after it, *len = body size, and return 0.
 // Wired for plain http (port 80 or the URL port) and for https (TLS 1.3, port 443 or the URL port, certificate always checked).
+static int net_fetch_stub_inner(const WebUrl* u, unsigned char** data, unsigned int* len, char* mime, int mimemax,
+                   unsigned int maxlen, char* redirect_to, int redirmax);
 int net_fetch_stub(const WebUrl* u, unsigned char** data, unsigned int* len, char* mime, int mimemax,
+                   unsigned int maxlen, char* redirect_to, int redirmax) {
+    net_set_caller("Browser");                          // the connection log shows who asked; the rules treat the Browser as untrusted
+    int r = net_fetch_stub_inner(u, data, len, mime, mimemax, maxlen, redirect_to, redirmax);
+    net_set_caller(0);
+    return r;
+}
+static int net_fetch_stub_inner(const WebUrl* u, unsigned char** data, unsigned int* len, char* mime, int mimemax,
                    unsigned int maxlen, char* redirect_to, int redirmax) {
     *data = 0; *len = 0;
     // https goes through TLS 1.3 (gfx_tls.cpp) with the certificate checked. It never falls back to plain http.

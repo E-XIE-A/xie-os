@@ -45,6 +45,14 @@ int  net_fetch_https_port(const char* host, const char* path, unsigned int port,
 const char* net_tls_error_text();
 extern bool net_https_clean;                              // after a successful https fetch: did the server end it with close_notify?
 
+// ---- who is talking, kill switch, rules (see section 6b in gfx_net.cpp) ----
+void net_set_caller(const char* who);       // the Browser/Terminal/... says who is asking, so the log can show it (0 = "system")
+void net_kill(bool on);                     // kill switch: on = no lookup, ping or connection goes out, open ones are cut
+bool net_killed();
+const char* net_block_reason();
+struct NetLogView { char who[10]; char dest[44]; unsigned int ago, in_b, out_b; unsigned short port; unsigned char what, state; };   // what: 1 DNS 2 TCP 3 PING 4 NOTE; state: 0 open 1 done 2 REFUSED 3 failed
+bool net_log_get(int i, NetLogView* v);     // entry i counted from the newest (0 = newest); false = no such entry             // why the last request was refused
+
 // ---- terminal commands (net, ping, nslookup, httpget). out() prints text. Returns false if cmd is not one of ours ----
 bool net_command(const char* cmd, void (*out)(const char*));
 
