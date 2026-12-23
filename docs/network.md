@@ -25,3 +25,12 @@ Normal connection logged with byte counts; kill switch refuses connection, ping 
 1. Move the ARP/IP/DHCP/DNS/TCP code out of the kernel into a sandbox box (the kernel only passes raw frames).
 2. USB Ethernet adapters and iPhone USB tethering drivers (both own code, cable only).
 3. Long fuzzing and attack tests of everything above, then a VPN client.
+
+## Fuzzing and attack tests (uapp49)
+`bash tools/net_fuzz.sh` builds XIE's real network code (`gfx_net.cpp`) into a PC program with a fake network card and checks it two ways:
+
+1. **Behaviour tests** (25): a forged reset that is only roughly right must not close a connection (only the exact expected number does, RFC 5961); data with gaps or old data is not accepted; an ACK for bytes never sent is ignored; packets for connections that do not exist get no answer (no listening, no RST); a ping gets no answer; a DNS answer with the wrong id, wrong port, wrong server or **for a different name than we asked** is ignored; an unasked DHCP offer/ACK, or one for another machine, changes nothing; a packet that claims to come from our own address is dropped.
+2. **Fuzzing**: millions of random and mutated ARP, ICMP, DHCP, DNS, UDP and TCP packets (broken lengths, options, checksums, odd states) under AddressSanitizer and UndefinedBehaviorSanitizer. Last run: 10+ million packets, no crash.
+
+Two weak spots were found and fixed by the behaviour tests: (a) a reset was believed anywhere inside the receive window; now it must be exact, otherwise XIE answers with a plain ACK; (b) a DNS answer was accepted without checking that it repeated our question; now the name, type and class must match (upper/lower case is ignored).
+ICMP error messages (the "forged ICMP" attack on TCP) cannot hurt: XIE does not act on them at all.

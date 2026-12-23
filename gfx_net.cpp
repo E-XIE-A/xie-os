@@ -577,6 +577,7 @@ static void dhcp_step() {
 // ---- DNS: a question in a UDP packet to port 53; the answer carries the IP address (record type A) ----
 struct DnsCache { char name[48]; u32 ip; u32 expire; };
 static DnsCache dns_cache[8]; static int dns_cache_n = 0;
+static u8 dns_q[270]; static int dns_qlen = 0;                    // the question we sent (name + type + class, as it goes on the wire): an answer must repeat exactly this
 static u16 dns_id = 0, dns_lport = 0; static int dns_got = 0;   // dns_got: 0 waiting, 1 answer, 2 name does not exist, 3 server error (retry)
 static u32 dns_ip_result = 0, dns_ttl_result = 0;
 
@@ -594,6 +595,7 @@ static int dns_skip_name(const u8* p, int len, int pos) {
 }
 
 // A UDP answer from the DNS server arrived.
+static char lower(char c);
 static void dns_rx(const u8* p, int len) {
     if (dns_got != 0 || len < 12 || rd16(p) != dns_id) return;
     u16 flags = rd16(p + 2);
@@ -603,6 +605,9 @@ static void dns_rx(const u8* p, int len) {
     int an = rd16(p + 6);
     int pos = dns_skip_name(p, len, 12);
     if (pos < 0 || pos + 4 > len) return;
+    // the answer must repeat OUR question (same name, same type and class): an answer for some other name is never accepted
+    if (dns_qlen <= 0 || pos - 12 + 4 != dns_qlen) return;
+    for (int i = 0; i < dns_qlen; i++) if (lower((char)p[12 + i]) != lower((char)dns_q[i])) return;
     if (rd16(p + pos) != 1 || rd16(p + pos + 2) != 1) return;    // we asked type A, class IN
     pos += 4;
     for (int i = 0; i < an && i < 32; i++) {
@@ -699,6 +704,7 @@ static bool dns_resolve_raw(const char* name, u32* out) {
             i = j + 1;
         }
         q[o++] = 0; wr16(q + o, 1); wr16(q + o + 2, 1); o += 4;  // type A, class IN
+        memcpy(dns_q, q + 12, o - 12); dns_qlen = o - 12;
         udp_send(my_dns, dns_lport, (u16)dns_port, q, o);
         u32 end = ticks + 200;
         while (dns_got == 0 && !after(end)) net_nap();
@@ -1007,8 +1013,9 @@ static void tcp_rx(u32 src, u32 dst, const u8* p, int len) {
         return;
     }
 
-    if (flags & F_RST) {                                         // a reset is only believed when its sequence number is inside our window
-        if ((u32)(seq - c->rcv_nxt) < RXB) { c->state = S_CLOSED; c->err = 1; c->rtx_armed = false; }
+    if (flags & F_RST) {                                         // a reset is only believed when its sequence number is EXACTLY the one we expect (RFC 5961)
+        if (seq == c->rcv_nxt) { c->state = S_CLOSED; c->err = 1; c->rtx_armed = false; }          // exactly the number we expect: believed
+        else if ((u32)(seq - c->rcv_nxt) < RXB) tcp_ack_now(c);                                  // inside the window but not exact: could be forged. Answer with a plain ACK; a real peer then resends the reset with the right number
         return;
     }
     if (flags & F_SYN) { tcp_ack_now(c); return; }               // duplicate SYN-ACK: just ack again
