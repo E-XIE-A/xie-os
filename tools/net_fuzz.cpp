@@ -9,6 +9,10 @@ void wait_ticks(unsigned int h) { ticks += h ? h : 1; }
 void* kmalloc(unsigned int n) { return malloc(n); }
 void kfree(void* p) { free(p); }
 extern "C" void crypto_random(void* b, size_t n) { for (size_t i = 0; i < n; i++) ((unsigned char*)b)[i] = (unsigned char)rand(); }
+bool usb_net_present() { return false; }
+const unsigned char* usb_net_mac() { return 0; }
+bool usb_net_send(const unsigned char*, int) { return false; }
+int usb_net_recv(unsigned char*, int) { return 0; }
 extern "C" void crypto_random_add(const void*, size_t) {}
 int uapp_tls_fetch(int, const char*, const char*, unsigned int, unsigned int, char*, int, int*, int*, bool*, char*) { return -1; }
 void shell_datetime_utc(int* y, int* mo, int* d, int* h, int* mi, int* s) { *y = 2026; *mo = 12; *d = 23; *h = 12; *mi = 0; *s = 0; }

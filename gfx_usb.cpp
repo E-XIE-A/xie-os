@@ -55,8 +55,7 @@ static u32 cpuid_measure() {
     if (maxleaf >= 0x15) {
         asm volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x15));
         if (a != 0 && b != 0 && c != 0) {                             // TSC Hz = crystal Hz * numerator / denominator
-            u64 hz = (u64)c * b / a;
-            return (u32)(hz / 1000);
+            return (c / 1000) * b / a;                                // TSC kHz = crystal kHz * numerator / denominator (32-bit maths only: the 32-bit kernel cannot divide 64-bit numbers)
         }
     }
     if (maxleaf >= 0x16) {
@@ -129,6 +128,8 @@ struct Dev {
     Hid hid[MAX_HID]; u8 nhid;
     // mass storage
     bool msc; u8 bin_dci, bout_dci; Ring bin, bout;
+    // USB Ethernet adapter (CDC-ECM): it reuses bin/bout for its two bulk endpoints
+    bool ecm; u8 ecm_ctl_iface, ecm_data_iface, ecm_mac_str; u16 ecm_mps;
 };
 static volatile u8* g_cap = 0; static volatile u8* g_op = 0; static volatile u8* g_rt = 0; static volatile u8* g_db = 0;
 static u32 g_ctxsz = 32, g_maxslots = 0, g_maxports = 0;
@@ -142,6 +143,24 @@ static char g_note[160];
 static volatile bool g_cmd_done; static u32 g_cmd_cc, g_cmd_slot;
 static volatile bool g_x_done[MAX_SLOT][32]; static u8 g_x_cc[MAX_SLOT][32];
 
+// ---- USB Ethernet adapter (CDC-ECM): the controller fills 8 receive buffers; the network code takes the frames out in order ----
+#define ECM_RXN 8
+#define ECM_BUF 2048                                         // one received Ethernet frame (at most 1514 bytes) per buffer
+static u8* g_ecm_rx = 0;                                     // ECM_RXN buffers of ECM_BUF bytes
+static u8* g_ecm_tx = 0;                                     // one buffer for sending
+static volatile u32 g_ecm_len[ECM_RXN];                      // bytes received into each buffer (0 = a failed transfer)
+static volatile u32 g_ecm_head = 0, g_ecm_tail = 0;          // head: next frame for the network code; tail: next buffer the controller finishes
+static u32 g_ecm_rx_n = 0, g_ecm_tx_n = 0, g_ecm_err = 0;    // counters shown by hwinfo
+static u8 g_ecm_mac[6];
+// A receive transfer finished (called for every event on the adapter's bulk-in endpoint). s = the event's status word: completion code + bytes NOT transferred.
+static void ecm_rx_event(u32 s) {
+    u32 cc = s >> 24, left = s & 0xFFFFFF;
+    u32 i = g_ecm_tail % ECM_RXN;
+    bool ok = (cc == 1 || cc == 13) && left <= ECM_BUF;      // 1 = success, 13 = short packet (normal: frames are shorter than the buffer)
+    g_ecm_len[i] = ok ? ECM_BUF - left : 0;
+    if (!ok) g_ecm_err++;
+    g_ecm_tail++;
+}
 static void kbd_report(Hid& d, const u8* r);
 static void mouse_report(const u8* r);
 static void hid_requeue(Dev& d, Hid& h);
@@ -159,6 +178,7 @@ static void process_events() {
             if (slot < MAX_SLOT && dci < 32) {
                 g_x_cc[slot][dci] = (u8)cc; g_x_done[slot][dci] = true;
                 Dev& d = g_dev[slot];
+                if (d.used && d.ecm && dci == d.bin_dci) { g_x_done[slot][dci] = false; ecm_rx_event(e.s); }
                 for (u32 k = 0; d.used && k < d.nhid; k++) {
                     Hid& h = d.hid[k]; if (h.dci != dci) continue;
                     g_x_done[slot][dci] = false;
@@ -381,6 +401,70 @@ static void scan_hub(Dev& h, bool superspeed);
 // Where a new device sits: which port of the PC, its speed, and (behind a hub) the hub it hangs on and the port of that hub.
 struct Place { u32 port, speed; Dev* hub; u32 hub_port; };
 
+// ---- USB Ethernet adapter: start-up and the two calls the network code uses ----
+static void ecm_queue_rx(Dev& d, u32 i) {
+    ring_push(d.bin, (u64)(__UINTPTR_TYPE__)(g_ecm_rx + i * ECM_BUF), ECM_BUF, (1u << 10) | (1u << 5));   // a normal transfer, interrupt when done
+    barrier(); wr32(g_db, 4 * d.slot, d.bin_dci);
+}
+static Dev* g_ecm = 0;
+static void ecm_start(Dev& v) {
+    u8 sb[64]; zero(sb, sizeof(sb));
+    // the MAC address is stored as text: a string descriptor with 12 hex digits (each one a 16-bit character)
+    if (!control(v, 0x80, 6, (u16)(0x0300 | v.ecm_mac_str), 0x0409, 26, sb) || sb[1] != 3 || sb[0] < 26) { note("ethernet: no MAC address. "); v.ecm = false; return; }
+    for (int i = 0; i < 6; i++) {
+        u8 hi = sb[2 + 4 * i], lo = sb[4 + 4 * i];
+        hi = (u8)(hi <= '9' ? hi - '0' : (hi | 32) - 'a' + 10); lo = (u8)(lo <= '9' ? lo - '0' : (lo | 32) - 'a' + 10);
+        if (hi > 15 || lo > 15) { note("ethernet: bad MAC address. "); v.ecm = false; return; }
+        g_ecm_mac[i] = (u8)((hi << 4) | lo);
+    }
+    g_ecm_rx = (u8*)pool_alloc(ECM_RXN * ECM_BUF, 64); g_ecm_tx = (u8*)pool_alloc(ECM_BUF, 64);
+    if (!g_ecm_rx || !g_ecm_tx) { note("out of pool (ethernet). "); g_ecm_rx = 0; v.ecm = false; return; }
+    control(v, 0x01, 11, 1, v.ecm_data_iface, 0, 0);          // SET_INTERFACE: alternative 1 = the one with the data endpoints
+    control(v, 0x21, 0x43, 0x000C, v.ecm_ctl_iface, 0, 0);    // SET_ETHERNET_PACKET_FILTER: our own address + broadcast only (no multicast, not promiscuous)
+    g_ecm = &v; g_ecm_head = g_ecm_tail = 0;
+    for (u32 i = 0; i < ECM_RXN; i++) ecm_queue_rx(v, i);
+}
+bool usb_net_present() { return g_ecm != 0; }
+const unsigned char* usb_net_mac() { return g_ecm_mac; }
+// Sends one Ethernet frame (14..1514 bytes, no CRC). Waits until the adapter took it.
+bool usb_net_send(const unsigned char* f, int len) {
+    if (!g_ecm || len < 14 || len > 1514) return false;
+    Dev& d = *g_ecm; u32 n = (u32)len;
+    copy(g_ecm_tx, f, n);
+    if (n % d.ecm_mps == 0) g_ecm_tx[n++] = 0;                // a frame that exactly fills USB packets would need an empty packet after it; one padding byte (ignored by IP) does the same job
+    g_sync++;
+    bool ok = bulk(d, false, g_ecm_tx, n);
+    g_sync--;
+    if (ok) g_ecm_tx_n++; else g_ecm_err++;
+    return ok;
+}
+// Copies the oldest received frame into out (room max). Returns its length, 0 = nothing waiting.
+int usb_net_recv(unsigned char* out, int max) {
+    if (!g_ecm) return 0;
+    int got = 0;
+    while (g_ecm_head != g_ecm_tail) {
+        u32 i = g_ecm_head % ECM_RXN; u32 n = g_ecm_len[i];
+        if (n >= 14 && (int)n <= max) { copy(out, g_ecm_rx + i * ECM_BUF, n); got = (int)n; g_ecm_rx_n++; }
+        g_ecm_head++;
+        ecm_queue_rx(*g_ecm, i);                               // hand the buffer back to the controller
+        if (got) break;
+    }
+    return got;
+}
+// Does this configuration descriptor contain an interface of class c (3 = keyboard/mouse, 8 = storage, 9 = hub)?
+static bool cfg_has(const u8* cfg, u32 total, u32 c) {
+    for (u32 o = 9; o + 2 <= total && cfg[o] >= 2 && o + cfg[o] <= total; o += cfg[o]) if (cfg[o + 1] == 4 && cfg[o] >= 9 && cfg[o + 5] == c) return true;
+    return false;
+}
+// Does it contain a CDC-ECM adapter? (control interface class 2 / subclass 6, a data interface class 10, and the "Ethernet" functional descriptor)
+static bool cfg_has_ecm(const u8* cfg, u32 total) {
+    bool ctl = false, data = false, func = false;
+    for (u32 o = 9; o + 2 <= total && cfg[o] >= 2 && o + cfg[o] <= total; o += cfg[o]) {
+        if (cfg[o + 1] == 4 && cfg[o] >= 9) { if (cfg[o + 5] == 2 && cfg[o + 6] == 6) ctl = true; else if (cfg[o + 5] == 0x0A) data = true; }
+        else if (cfg[o + 1] == 0x24 && cfg[o] >= 13 && cfg[o + 2] == 0x0F) func = true;
+    }
+    return ctl && data && func;
+}
 static bool setup_device(const Place& at) {
     u32 port = at.port, speed = at.speed;
     u32 r = command(0, 0, 9u << 10);                         // ENABLE SLOT
@@ -423,17 +507,38 @@ static bool setup_device(const Place& at) {
     if (!control(v, 0x80, 6, 0x0200, 0, 9, cfg)) { note("no config descriptor. "); return false; }
     u32 total = cfg[2] | (cfg[3] << 8); if (total > sizeof(cfg)) total = sizeof(cfg);
     if (!control(v, 0x80, 6, 0x0200, 0, (u16)total, cfg)) { note("no full config. "); return false; }
+    // Some adapters have several configurations (the first may be a vendor mode; another one is standard USB Ethernet = CDC-ECM).
+    // When the first one has no keyboard/mouse/storage/hub and no ECM, look at the others and take the first one that has ECM.
+    if (desc[17] > 1 && desc[4] != 9 && !cfg_has(cfg, total, 3) && !cfg_has(cfg, total, 8) && !cfg_has(cfg, total, 9) && !cfg_has_ecm(cfg, total)) {
+        for (u32 ci = 1; ci < desc[17] && ci < 6; ci++) {
+            if (!control(v, 0x80, 6, (u16)(0x0200 | ci), 0, 9, cfg)) continue;
+            u32 t2 = cfg[2] | (cfg[3] << 8); if (t2 > sizeof(cfg)) t2 = sizeof(cfg);
+            if (!control(v, 0x80, 6, (u16)(0x0200 | ci), 0, (u16)t2, cfg)) continue;
+            if (cfg_has_ecm(cfg, t2)) { total = t2; break; }
+            if (ci + 1 >= desc[17] || ci + 1 >= 6) { total = 0; }                    // none had ECM: read the first one again below
+        }
+        if (total == 0 || !cfg_has_ecm(cfg, total)) {
+            zero(cfg, sizeof(cfg));
+            control(v, 0x80, 6, 0x0200, 0, 9, cfg); total = cfg[2] | (cfg[3] << 8); if (total > sizeof(cfg)) total = sizeof(cfg);
+            control(v, 0x80, 6, 0x0200, 0, (u16)total, cfg);
+        }
+    }
     // Walk the descriptors and pick everything we can use: boot keyboards and mice (class 3, subclass 1) and bulk-only storage (8/6/0x50).
-    u32 mask = 0, maxdci = 1, bin = 0, bout = 0; int iface = 0, ikind = 0;   // ikind: 1 keyboard, 2 mouse, 3 storage, 4 hub
+    u32 mask = 0, maxdci = 1, bin = 0, bout = 0; int iface = 0, ikind = 0;   // ikind: 1 keyboard, 2 mouse, 3 storage, 4 hub, 6 USB Ethernet data interface
+    int ecm_ctl = -1, ecm_data = -1, ecm_mac_idx = 0;
     bool hub = desc[4] == 9;
     for (u32 o = 9; o + 2 <= total && cfg[o] >= 2 && o + cfg[o] <= total; o += cfg[o]) {
         if (cfg[o + 1] == 4 && cfg[o] >= 9) {               // interface
             iface = cfg[o + 2]; ikind = 0;
-            if (cfg[o + 3] != 0) continue;                   // an alternative version of the interface: not used
+            if (cfg[o + 3] != 0) { if (cfg[o + 3] == 1 && cfg[o + 5] == 0x0A && iface == ecm_data) ikind = 6; continue; }   // an alternative version of the interface: only alternative 1 of the Ethernet data interface is used (it has the two bulk endpoints)
             u32 c = cfg[o + 5], sub = cfg[o + 6], pr = cfg[o + 7];
             if (c == 3 && sub == 1 && (pr == 1 || pr == 2)) ikind = (int)pr;
             else if (c == 8 && sub == 6 && pr == 0x50 && !bin && !bout) ikind = 3;
             else if (c == 9) hub = true;
+            else if (c == 2 && sub == 6 && ecm_ctl < 0) ecm_ctl = iface;
+            else if (c == 0x0A && ecm_ctl >= 0 && ecm_data < 0) ecm_data = iface;
+        } else if (cfg[o + 1] == 0x24 && cfg[o] >= 13 && cfg[o + 2] == 0x0F && ecm_ctl >= 0) {   // CDC "Ethernet networking" functional descriptor: byte 3 = which string holds the MAC address
+            ecm_mac_idx = cfg[o + 3];
         } else if (cfg[o + 1] == 5 && cfg[o] >= 7 && ikind) {   // endpoint
             u32 addr = cfg[o + 2], num = addr & 15, attr = cfg[o + 3] & 3, em = (cfg[o + 4] | (cfg[o + 5] << 8)) & 0x7FF, iv = cfg[o + 6];
             if (!num) continue;
@@ -450,9 +555,10 @@ static bool setup_device(const Place& at) {
                 set_ep(v.in_ctx, h.dci, 7, em ? em : 8, interval, h.ring, h.len);
                 mask |= 1u << h.dci; if (h.dci > maxdci) maxdci = h.dci;
                 v.nhid++; ikind = 0;                         // one endpoint per keyboard / mouse is enough
-            } else if (ikind == 3 && attr == 2) { if (addr & 0x80) bin = num; else bout = num; }
+            } else if ((ikind == 3 || ikind == 6) && attr == 2) { if (addr & 0x80) bin = num; else bout = num; }
         }
     }
+    if (bin && bout && ecm_data >= 0 && ecm_mac_idx && !g_ecm_rx) { v.ecm = true; v.ecm_ctl_iface = (u8)ecm_ctl; v.ecm_data_iface = (u8)ecm_data; v.ecm_mac_str = (u8)ecm_mac_idx; }   // a USB Ethernet adapter (only the first one is used)
     if (bin && bout) {
         v.bin_dci = (u8)(bin * 2 + 1); v.bout_dci = (u8)(bout * 2);
         if (!ring_make(v.bin, 16) || !ring_make(v.bout, 16)) { note("out of pool. "); return false; }
@@ -462,10 +568,10 @@ static bool setup_device(const Place& at) {
         mask |= (1u << v.bin_dci) | (1u << v.bout_dci);
         if (v.bin_dci > maxdci) maxdci = v.bin_dci;
         if (v.bout_dci > maxdci) maxdci = v.bout_dci;
-        v.msc = true;
+        if (v.ecm) v.ecm_mps = (u16)m; else v.msc = true;
     }
     if (hub) {
-        v.nhid = 0; v.msc = false;
+        v.nhid = 0; v.msc = false; v.ecm = false;
         if (!control(v, 0, 9, cfg[5], 0, 0, 0)) { note("hub set-config failed. "); return false; }
         scan_hub(v, speed >= 4);
         return true;
@@ -475,8 +581,9 @@ static bool setup_device(const Place& at) {
     sc = ctx(v.in_ctx, 1);
     sc[0] = v.route | (speed << 20) | (maxdci << 27); sc[1] = (port + 1) << 16; sc[2] = v.tt_slot | ((u32)v.tt_port << 8); sc[3] = 0;
     r = command((u64)(__UINTPTR_TYPE__)v.in_ctx, 0, (12u << 10) | ((u32)v.slot << 24));   // CONFIGURE ENDPOINT
-    if (r != 1) { note("configure-endpoint failed. "); v.nhid = 0; v.msc = false; return false; }
+    if (r != 1) { note("configure-endpoint failed. "); v.nhid = 0; v.msc = false; v.ecm = false; return false; }
     if (!control(v, 0, 9, cfg[5], 0, 0, 0)) note("set-config failed. ");                  // SET_CONFIGURATION(value)
+    if (v.ecm) ecm_start(v);
     for (u32 k = 0; k < v.nhid; k++) {
         Hid& h = v.hid[k];
         control(v, 0x21, 0x0B, 0, h.iface, 0, 0);            // SET_PROTOCOL: boot protocol
@@ -652,7 +759,7 @@ bool usb_init() {
         e = tsc() + 1000 * TSC_MS; while ((rd32(g_op, 0) & 2) && tsc() < e) { }
         e = tsc() + 1000 * TSC_MS; while ((rd32(g_op, 4) & (1u << 11)) && tsc() < e) { }
         if (rd32(g_op, 4) & (1u << 11)) { note("controller never became ready. "); continue; }
-        zero(g_pool, POOL_SIZE); g_pool_used = 0; zero(g_dev, sizeof(g_dev));
+        zero(g_pool, POOL_SIZE); g_pool_used = 0; zero(g_dev, sizeof(g_dev)); g_ecm = 0; g_ecm_rx = 0; g_ecm_tx = 0; g_ecm_head = g_ecm_tail = 0;   // (a second try on another controller starts the Ethernet adapter search again)
         wr32(g_op, 0x38, g_maxslots);
         g_dcbaa = (u64*)pool_alloc(2048, 64);
         u32 nscratch = (((hcs2 >> 21) & 31) << 5) | ((hcs2 >> 27) & 31);
@@ -714,6 +821,8 @@ int usb_report(char* out, int max) {
     cat(out, n, max, " ports "); cat_num(out, n, max, g_maxports); cat(out, n, max, ", devices "); cat_num(out, n, max, g_nports_dev); cat(out, n, max, ", hubs "); cat_num(out, n, max, g_nhubs);
     cat(out, n, max, ", controllers tried "); cat_num(out, n, max, g_nctrl); cat(out, n, max, ", CPU "); cat_num(out, n, max, g_ms / 1000); cat(out, n, max, " MHz (CPUID says "); cat_num(out, n, max, g_ms_cpuid / 1000); cat(out, n, max, ", tick check "); cat_num(out, n, max, g_ms_ticks / 1000); cat(out, n, max, ")\n");
     cat(out, n, max, g_kbd ? " keyboard: yes\n" : " keyboard: none\n");
+    if (g_ecm) { cat(out, n, max, " ethernet adapter: yes (USB, CDC-ECM), frames in "); cat_num(out, n, max, g_ecm_rx_n); cat(out, n, max, " out "); cat_num(out, n, max, g_ecm_tx_n); cat(out, n, max, " errors "); cat_num(out, n, max, g_ecm_err); cat(out, n, max, "\n"); }
+    else cat(out, n, max, " ethernet adapter: none (USB)\n");
     cat(out, n, max, g_mouse ? " mouse: yes\n" : " mouse: none\n");
     if (usb_msc_present()) { cat(out, n, max, " flash drive: "); cat_num(out, n, max, g_msc_blocks / 2048); cat(out, n, max, " MB, system partition "); cat(out, n, max, g_sys_start ? "yes" : "NO"); cat(out, n, max, ", data partition "); cat(out, n, max, g_data_start ? "yes\n" : "NO\n"); }
     else cat(out, n, max, " flash drive: none\n");

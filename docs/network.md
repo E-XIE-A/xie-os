@@ -34,3 +34,11 @@ Normal connection logged with byte counts; kill switch refuses connection, ping 
 
 Two weak spots were found and fixed by the behaviour tests: (a) a reset was believed anywhere inside the receive window; now it must be exact, otherwise XIE answers with a plain ACK; (b) a DNS answer was accepted without checking that it repeated our question; now the name, type and class must match (upper/lower case is ignored).
 ICMP error messages (the "forged ICMP" attack on TCP) cannot hurt: XIE does not act on them at all.
+
+## USB Ethernet adapter (uapp50)
+XIE can use a standard USB Ethernet adapter (CDC-ECM class) as its network card, cable only. Plug the adapter in BEFORE starting XIE (it is looked for at start-up; plugging in later is not noticed yet). Without an adapter XIE still uses the Intel e1000 card (QEMU).
+- `hwinfo` shows `ethernet adapter: yes (USB, CDC-ECM), frames in/out/errors`; `net` shows the card name, MAC address and DHCP result.
+- Many adapters have several modes ("configurations"). XIE looks at all of them and picks the one that is standard Ethernet (ECM). Adapters that only offer vendor-specific modes (many cheap ASIX/Realtek models) or RNDIS do not work yet. A model with an ECM mode (some Realtek RTL8153 dongles do) will.
+- How it works (gfx_usb.cpp): finds the control interface (class 2/6) and the data interface (class 10, alternative setting 1 with two bulk endpoints), reads the MAC address from its string descriptor, selects "own address + broadcast only" (no multicast, not promiscuous), keeps 8 receive buffers queued so frames are not lost, and sends one frame per transfer. The network code (gfx_net.cpp) treats it like the e1000: same firewall, same log, same fuzzed parsers.
+- Checks on a malicious adapter: descriptors are bounds-checked, a received frame is only taken when its length is 14..2048, the MAC address text must be 12 hex digits.
+- Tested in QEMU with a virtual USB adapter: found, DHCP, web fetch, and a 400 KB download that matched byte for byte (same as over the e1000). NOT tested: a real adapter, unplugging while running, hot-plugging, the iPhone (its tethering uses Apple's own protocol: next step).

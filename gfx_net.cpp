@@ -4,6 +4,7 @@
 // there are no listening sockets (unwanted packets are silently dropped), and random numbers come from the CPU time-stamp counter.
 #include "gfx_net.h"
 #include "gfx_crypto.h"
+#include "gfx_usb.h"                                  // usb_net_*: a USB Ethernet adapter (CDC-ECM) can be the network card
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -164,6 +165,7 @@ static void pci_scan() {
 struct RxDesc { u32 addr_lo, addr_hi; u16 length, csum; u8 status, errors; u16 special; };
 struct TxDesc { u32 addr_lo, addr_hi; u16 length; u8 cso, cmd, status, css; u16 special; };
 
+static bool usb_nic = false;              // true: the network card is a USB Ethernet adapter (gfx_usb.cpp), not the e1000
 static volatile u8* nic_regs = 0;         // BAR0 (identity mapped: the address in the register IS the address we use)
 static bool nic_ok = false;
 static volatile RxDesc* rxd; static volatile TxDesc* txd;
@@ -262,6 +264,7 @@ static bool nic_init() {
 // Sends one finished Ethernet frame (without CRC). Returns false when the transmit ring is stuck.
 static bool nic_send(const u8* f, int len) {
     if (!nic_ok || len < 14 || len > 1514) return false;
+    if (usb_nic) { if (!usb_net_send(f, len)) { st_tx_drop++; return false; } st_tx++; return true; }
     volatile TxDesc* d = &txd[tx_cur];
     int spin = 0;
     while (!(d->status & 1) && spin < 200000) spin++;            // wait until the card finished with this slot
@@ -1271,8 +1274,12 @@ static bool in_poll = false;
 void net_init() {
     if (nic_ok) return;
     rng_state ^= ticks;
-    pci_scan();
-    nic_ok = nic_init();
+    if (usb_net_present()) {                                     // a USB Ethernet adapter was plugged in at start-up: use it (cable only)
+        usb_nic = true; nic_ok = true; memcpy(my_mac, usb_net_mac(), 6);
+    } else {
+        pci_scan();
+        nic_ok = nic_init();
+    }
     net_rand();
     dhcp_state = 0;
 }
@@ -1280,7 +1287,14 @@ void net_init() {
 void net_poll() {
     if (!nic_ok || in_poll) return;
     in_poll = true;
-    for (int n = 0; n < 32; n++) {                               // handle at most 32 frames per call so we never hog the CPU
+    if (usb_nic) {
+        static u8 ubuf[2048];
+        for (int n = 0; n < 32; n++) {                           // same rule: at most 32 frames per call
+            int len = usb_net_recv(ubuf, (int)sizeof ubuf);
+            if (len <= 0) break;
+            st_rx++; eth_rx(ubuf, len);
+        }
+    } else for (int n = 0; n < 32; n++) {                        // handle at most 32 frames per call so we never hog the CPU
         volatile RxDesc* d = &rxd[rx_cur];
         if (!(d->status & 1)) break;
         u32 len = d->length; u8 st = d->status, er = d->errors;
@@ -1297,7 +1311,7 @@ void net_poll() {
 }
 
 bool net_present() { return nic_ok; }
-bool net_link() { return nic_ok && (reg_r(E_STATUS) & 2); }
+bool net_link() { return nic_ok && (usb_nic || (reg_r(E_STATUS) & 2)); }   // (a USB adapter reports no link state here: it is treated as always linked)
 bool net_up() { return nic_ok && my_ip != 0; }
 u32 net_ip() { return my_ip; }
 u32 net_mask() { return my_mask; }
@@ -1358,8 +1372,8 @@ static void cmd_status(void (*out)(const char*), const char* arg) {
         return;
     }
     l[0] = 0; lcat_num(l, 96, pci_n); lcat(l, 96, " PCI devices found (net pci lists them). Network card: ");
-    lcat(l, 96, nic_ok ? "Intel e1000\n" : "none\n"); out(l);
-    if (!nic_ok) { out("No network card. Start QEMU with: -nic user,model=e1000\n"); return; }
+    lcat(l, 96, nic_ok ? (usb_nic ? "USB Ethernet adapter (CDC-ECM)\n" : "Intel e1000\n") : "none\n"); out(l);
+    if (!nic_ok) { out("No network card. Plug in a USB Ethernet adapter before starting XIE (or in QEMU: -nic user,model=e1000).\n"); return; }
     l[0] = 0; lcat(l, 96, "MAC "); for (int i = 0; i < 6; i++) { lcat_hex(l, 96, my_mac[i], 2); if (i < 5) lcat(l, 96, ":"); }
     lcat(l, 96, net_link() ? "  link: up\n" : "  link: DOWN\n"); out(l);
     char t[16];

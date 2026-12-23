@@ -17,3 +17,8 @@ bool usb_sys_write(unsigned int lba, const void* buf);
 bool usb_sys_present();
 unsigned int usb_data_start();                           // first sector of the FAT32 data partition on the stick (0 = none)
 int  usb_report(char* out, int max);                     // text for the `hwinfo` command: controller, ports, devices
+// USB Ethernet adapter (standard CDC-ECM): the network code uses these instead of the e1000 card when an adapter is plugged in at start-up.
+bool usb_net_present();
+const unsigned char* usb_net_mac();                      // 6 bytes
+bool usb_net_send(const unsigned char* frame, int len);  // one Ethernet frame (14..1514 bytes, no CRC)
+int  usb_net_recv(unsigned char* out, int max);          // oldest received frame, 0 = none waiting
