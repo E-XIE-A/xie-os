@@ -10,6 +10,7 @@
 // (bad/hostile file, too big, out of memory). The caller frees it with kfree(). png_error() says what went wrong.
 unsigned int* png_decode(const unsigned char* data, unsigned int len, int* w, int* h);
 const char* png_error();
+unsigned int png_unzip(const unsigned char* in, unsigned int inlen, unsigned char* out, unsigned int outcap);   // zlib data of unknown size (PDF)
 
 // Encodes w*h pixels (0xAARRGGBB) into a PNG file: filters each row, then zlib (LZ77 + fixed Huffman, or "stored").
 // Returns a kmalloc'ed buffer (free it with kfree()) and puts its size in *outlen; 0 on failure.

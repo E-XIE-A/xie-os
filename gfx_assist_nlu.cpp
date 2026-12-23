@@ -130,7 +130,7 @@ bool is_stop(const char* w) { char b[28]; int n = as_len(w); if (n > 20) return 
     for (const char* s = stops; *s; s++) { int k = 0; while (b[k] && s[k] == b[k]) k++; if (!b[k]) return true; } return false; }
 
 // ---- app names ----
-static const char* const appn[GA_COUNT] = { "Calculator", "System Info", "Paint", "Minesweeper", "Notes", "Files", "Terminal", "Snake", "Settings", "Media Player", "Files", "Notepad", "Pictures", "Clock", "Task Manager", "Settings", "Help", "Code", "Photo Lab", "Video Editor", "Web Browser", "Assistant", "Beats" };
+static const char* const appn[GA_COUNT] = { "Calculator", "System Info", "Paint", "Minesweeper", "Notes", "Files", "Terminal", "Snake", "Settings", "Media Player", "Files", "Notepad", "Pictures", "Clock", "Task Manager", "Settings", "Help", "Code", "Photo Lab", "Video Editor", "Web Browser", "Assistant", "Beats", "Unit Converter", "Calendar", "To-Do", "PDF Reader" };
 const char* app_name(int a) { return (a >= 0 && a < GA_COUNT) ? appn[a] : "that app"; }
 struct AppAlias { signed char app; const char* names; };      // names separated by '|', words by ' '
 static const AppAlias aliases[] = {
@@ -139,7 +139,7 @@ static const AppAlias aliases[] = {
     { GA_PAINT, "paint|drawing|mspaint" }, { GA_CLOCK, "clock|calendar" }, { GA_TERMINAL, "terminal|console|shell|command line|command prompt|cmd" },
     { GA_CONTROL, "settings|control panel|preferences|options|setting" }, { GA_TASKMGR, "task manager|taskmgr|processes|task mgr" }, { GA_HELP, "help|manual|documentation" },
     { GA_CODE, "code editor|code|ide|vscode" }, { GA_IMAGE, "photo lab|photolab|photo editor|image editor" }, { GA_VIDEO, "video editor|movie editor|movie maker" }, { GA_BEATS, "beats|beat maker|drum machine|music studio" },
-    { GA_BROWSER, "web browser|browser|web|internet browser|www" }, { GA_SNAKE, "snake" }, { GA_MINES, "minesweeper|mine sweeper" },
+    { GA_BROWSER, "web browser|browser|web|internet browser|www" }, { GA_SNAKE, "snake" }, { GA_UNITS, "unit converter|units converter" }, { GA_CAL, "calendar" }, { GA_TODO, "to-do|todo|to do list|todo list" }, { GA_PDF, "pdf reader|pdf viewer|pdf" }, { GA_MINES, "minesweeper|mine sweeper" },
     { GA_SYSINFO, "system info|system information|system properties|sysinfo|my computer" },
 };
 // does the alias phrase start at token i? returns how many tokens it covers (0 = no)

@@ -41,6 +41,7 @@ static void say(const char* s) {
     CHAR16 b[2]; for (; *s; s++) { if (*s == '\n') { b[0] = '\r'; b[1] = 0; ST->cout->out(ST->cout, b); } b[0] = (u8)*s; b[1] = 0; ST->cout->out(ST->cout, b); }
 }
 static void sayn(u64 v) { char t[24]; int n = 0; if (!v) t[n++] = '0'; while (v) { t[n++] = '0' + v % 10; v /= 10; } char o[25]; int k = 0; while (n) o[k++] = t[--n]; o[k] = 0; say(o); }
+static void sayh(u64 v) { const char* h = "0123456789ABCDEF"; char o[19]; o[0]='0'; o[1]='x'; for (int i = 0; i < 16; i++) o[2+i] = h[(v >> (60 - i*4)) & 15]; o[18]=0; say(o); }
 static void hang(const char* why) { say("\nXIE loader stopped: "); say(why); say("\n"); for (;;) __asm__ volatile ("hlt"); }
 
 static EFI_STATUS read_file(void* root, const char* name, void* buf, UINTN max, UINTN* got) {
@@ -60,15 +61,20 @@ __asm__(
 "  mov rsi, [rbx + 0x810]\n   mov rdi, 0x3E0000\n   mov rcx, [rbx + 0x818]\n   rep movsb\n"                 // programs
 "  mov rsi, [rbx + 0x820]\n   mov rdi, 0x6000\n   mov rcx, 4096\n   rep movsb\n"                           // font
 "  mov dword ptr [0x5F00], 0x21455856\n"
-"  mov rax, [rbx + 0x828]\n   mov [0x5F04], eax\n   mov rax, [rbx + 0x830]\n   mov [0x5F08], eax\n"       // screen record
+"  mov rax, [rbx + 0x828]\n   mov [0x5F04], eax\n   shr rax, 32\n   mov [0x5F0C], eax\n"                 // screen record: address (low, high)
+"  mov rax, [rbx + 0x830]\n   mov [0x5F08], eax\n"                                                   // bytes per row
+"  mov rax, [rbx + 0x838]\n   mov [0x5F10], eax\n   shr rax, 32\n   mov [0x5F14], eax\n"                 // width, height
+"  mov rax, [rbx + 0x840]\n   mov [0x5F18], eax\n   mov dword ptr [0x5F1C], 0x32524353\n"                // flags, "SCR2" = these fields are valid
+"  mov rax, [rbx + 0x848]\n   mov [0x5F20], eax\n   shr rax, 32\n   mov [0x5F24], eax\n"                 // where the ACPI tables start (0 = unknown)
 "  lgdt [rbx + 0x940]\n"
 "  lea rax, [rip + code32]\n"
 "  push 0x08\n  push rax\n  retfq\n"
 ".code32\n"
 "code32:\n"
 "  mov ax, 0x10\n  mov ds, ax\n  mov es, ax\n  mov ss, ax\n  mov fs, ax\n  mov gs, ax\n"
-"  mov eax, cr0\n  and eax, 0x7FFFFFFF\n  mov cr0, eax\n"
+// PCID must be off BEFORE paging is switched off (the CPU refuses the other order)
 "  mov eax, cr4\n  and eax, 0xFFFDFFFF\n  mov cr4, eax\n"
+"  mov eax, cr0\n  and eax, 0x7FFFFFFF\n  mov cr0, eax\n"
 "  mov ecx, 0xC0000080\n  rdmsr\n  and eax, 0xFFFFFEFF\n  wrmsr\n"
 "  mov esp, 0x3F0000\n  mov eax, 0x210000\n  jmp eax\n"
 ".code64\n"
@@ -86,8 +92,9 @@ EFI_STATUS efi_main(HANDLE image, SYSTAB* st) {
     say("XIE UEFI loader\n");
     // keep the places the kernel needs free of our own buffers
     u64 a;
-    a = 0x200000; alloc(2, 2, 0x400, &a);              // 2 MB .. 6 MB: kernel, programs, stack
-    a = 0x5000;   alloc(2, 2, 3, &a);                  // 0x5000..0x7FFF: screen record and font
+    int warn = 0;
+    a = 0x200000; if (alloc(2, 2, 0x400, &a)) warn |= 1;              // 2 MB .. 6 MB: kernel, programs, stack
+    a = 0x5000;   if (alloc(2, 2, 3, &a)) warn |= 2;                  // 0x5000..0x7FFF: screen record and font
     // 1. files
     u8* lo = 0; void* img = 0;
     if (openp(image, (GUID*)&G_LOADED, (void**)&lo, image, 0, 1)) hang("no loaded-image protocol");
@@ -105,23 +112,42 @@ EFI_STATUS efi_main(HANDLE image, SYSTAB* st) {
     say("kernel bytes: "); sayn(klen); say("\n");
     // 2. graphics
     GOP* gop = 0; if (locate((GUID*)&G_GOP, 0, (void**)&gop)) hang("no graphics output");
-    u32 best = 0xFFFFFFFF; u64 bestarea = ~0ULL;
+    // The desktop is drawn at 1440x900. Best: exactly that. Next: the smallest bigger mode (the desktop sits in the middle).
+    // Last: the biggest smaller mode, e.g. 1366x768 on many laptops (the kernel shrinks the picture to fit).
+    // Pixels may be blue-green-red (fmt 1) or red-green-blue (fmt 0); the kernel swaps them if needed.
+    u32 best = 0xFFFFFFFF, small = 0xFFFFFFFF; u64 bestarea = ~0ULL, smallarea = 0;
     for (u32 m = 0; m < gop->mode->max; m++) {
         UINTN sz; GINFO* gi = 0; if (gop->query(gop, m, &sz, &gi)) continue;
-        if (gi->fmt != 1 || gi->hres < 1440 || gi->vres < 900) continue;
-        u64 ar = (u64)gi->hres * gi->vres; if (ar < bestarea) { bestarea = ar; best = m; }
+        if (gi->fmt > 1 || gi->hres > 4096 || gi->vres > 4096) continue;
+        u64 ar = (u64)gi->hres * gi->vres;
+        if (gi->hres >= 1440 && gi->vres >= 900) { if (ar < bestarea) { bestarea = ar; best = m; } }
+        else if (gi->hres >= 800 && gi->vres >= 600 && ar > smallarea) { smallarea = ar; small = m; }
     }
-    if (best == 0xFFFFFFFF) hang("no 1440x900 (or larger) graphics mode with blue-green-red pixels");
-    gop->set(gop, best);
+    if (best == 0xFFFFFFFF) best = small;
+#ifdef XIE_TEST_W
+    // test builds only (never in the real loader): force one size, to try how the kernel handles screens of other sizes
+    for (u32 m = 0; m < gop->mode->max; m++) { UINTN sz; GINFO* gi = 0; if (!gop->query(gop, m, &sz, &gi) && gi->hres == XIE_TEST_W && gi->vres == XIE_TEST_H) best = m; }
+#endif
+    if (best == 0xFFFFFFFF) hang("no usable graphics mode (needs at least 800x600, 32-bit pixels)");
+    if (gop->set(gop, best)) hang("the graphics mode could not be set");
     u64 lfb = gop->mode->fb; u32 pitch = gop->mode->info->ppsl * 4;
-    if (lfb >= 0x100000000ULL) hang("screen memory is above 4 GB");
+    u64 size = (u64)gop->mode->info->hres | ((u64)gop->mode->info->vres << 32), flags = gop->mode->info->fmt == 0 ? 1 : 0;
     say("screen "); sayn(gop->mode->info->hres); say("x"); sayn(gop->mode->info->vres); say("\n");
+    say("screen memory at "); sayh(lfb); say(lfb >= 0x100000000ULL ? " (above 4 GB)\n" : "\n");
+    if (warn) { say("note: the firmware did not give us the usual low memory ("); sayn(warn); say("). Trying anyway.\n"); ((EFI_STATUS(*)(UINTN))BS[28])(4000000); }
     // 3. the trampoline page and its parameters
     u64 t = 0xFFFFFFFF; if (alloc(1, 2, 1, &t)) hang("out of memory (trampoline)");
     u8* tp = (u8*)t; for (int i = 0; i < 4096; i++) tp[i] = 0;
     copy(tp, tramp_start, (UINTN)(tramp_end - tramp_start));
     u64* par = (u64*)(tp + 0x800);
-    par[0] = kb; par[1] = (klen + 7) & ~7ULL; par[2] = pb; par[3] = (plen + 7) & ~7ULL; par[4] = fb; par[5] = lfb; par[6] = pitch;
+    par[0] = kb; par[1] = (klen + 7) & ~7ULL; par[2] = pb; par[3] = (plen + 7) & ~7ULL; par[4] = fb; par[5] = lfb; par[6] = pitch; par[7] = size; par[8] = flags;
+    // ACPI: the firmware's description of the hardware (the kernel reads it to find touchpads and such). Prefer ACPI 2.0, else 1.0.
+    par[9] = 0;
+    for (UINTN i = 0; i < st->ntab; i++) {
+        const u8* e = (const u8*)st->tab + i * 24; const GUID* g = (const GUID*)e; u64 p = *(const u64*)(e + 16);
+        if (g->a == 0x8868E871 && g->b == 0xE4F1 && g->c == 0x11D3) par[9] = p;
+        else if (g->a == 0xEB9D2D30 && g->b == 0x2D88 && g->c == 0x11D3 && !par[9]) par[9] = p;
+    }
     u64* gdt = (u64*)(tp + 0x900); gdt[0] = 0; gdt[1] = 0x00cf9a000000ffffULL; gdt[2] = 0x00cf92000000ffffULL;
     u8* gp = tp + 0x940; *(u16*)gp = 23; *(u64*)(gp + 2) = (u64)(tp + 0x900);
     // 4. leave the firmware

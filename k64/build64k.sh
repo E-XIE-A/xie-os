@@ -3,7 +3,7 @@
 # Run it from the XIE folder, after "bash build.sh" (that makes the 32-bit app boxes and the renderer, which are reused as they are).
 set -e
 cd "$(dirname "$0")/.."
-UA_APPS="notepad calc clock mines paint help pictures code explorer image media video taskmgr sysinfo control assist tls beats"
+UA_APPS="notepad calc clock mines paint help pictures code explorer image media video taskmgr sysinfo control assist tls beats pdf units cal todo"
 F64="-m64 -ffreestanding -fno-exceptions -fno-rtti -fno-pic -fno-pie -fstack-protector-strong -mstack-protector-guard=global -fno-asynchronous-unwind-tables -fcf-protection=none -nostdlib -mno-red-zone -mgeneral-regs-only -mcmodel=small -fno-builtin -fno-tree-loop-distribute-patterns -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -fno-tree-vectorize"
 O=/tmp/k64obj; rm -rf $O; mkdir -p $O
 nasm -f elf64 k64/k64core.asm -o $O/k64core.o

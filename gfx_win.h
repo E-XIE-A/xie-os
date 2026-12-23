@@ -8,7 +8,7 @@ enum { GA_CALC = 0, GA_SYSINFO = 1, GA_PAINT = 2, GA_MINES = 3,
        GA_EXPLORER = 10,                    // the Files app (gapp_explorer.cpp); GA_FILES is the old text version
        GA_NOTEPAD = 11, GA_PICTURES = 12, GA_CLOCK = 13, GA_TASKMGR = 14, GA_CONTROL = 15, GA_HELP = 16,
        GA_CODE = 17, GA_IMAGE = 18, GA_VIDEO = 19, GA_BROWSER = 20, GA_ASSIST = 21,   // the new apps: each lives in its own gapp_*.cpp
-       GA_BEATS = 22, GA_COUNT = 23 };
+       GA_BEATS = 22, GA_UNITS = 23, GA_CAL = 24, GA_TODO = 25, GA_PDF = 26, GA_COUNT = 27 };
 
 struct GWin;
 struct VIcon;
@@ -50,6 +50,10 @@ extern const GApp gapp_media;    // gapp_media.cpp (Media Player)
 void media_request_file(const char* name);   // play a file of the data drive (by file name) in the Media Player
 extern const GApp gapp_explorer; // gapp_explorer.cpp (Files)
 extern const GApp gapp_beats;    // Beats (gapp_beats.cpp, ring 3 only)
+extern const GApp gapp_units;    // Unit Converter (gapp_units.cpp)
+extern const GApp gapp_cal;      // Calendar (gapp_cal.cpp)
+extern const GApp gapp_todo;     // To-Do (gapp_todo.cpp)
+extern const GApp gapp_pdf;      // PDF Reader (gapp_pdf.cpp)
 extern const GApp gapp_code, gapp_image, gapp_video, gapp_browser, gapp_assist;   // Code editor, Photo Lab, Video Editor, Web browser, Assistant
 extern const GApp gapp_notepad, gapp_pictures, gapp_clock, gapp_taskmgr, gapp_control, gapp_help;
 void notepad_request_file(const char* path);                    // open a text file in Notepad (call gwin_open(GA_NOTEPAD) too)

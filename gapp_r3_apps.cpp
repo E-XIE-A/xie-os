@@ -145,6 +145,10 @@ R3_APP(image, "Photo Lab", icon16_paint, 900, 600, 0, 1, 4)
 extern const GApp gapp_beats_k;
 static void nofb_draw_beats(GWin*, int cx, int cy) { nofb_draw_t("Beats", "(4 MB of the 24 MB that the boxes share).", cx, cy); }
 const GApp gapp_beats_k = { "Beats", icon16_notes, 560, 356, 0, nofb_draw_beats, 0, 0, 0, 0, 0, 0 };
+R3_APP(pdf, "PDF Reader", icon16_calc, 650, 520, 0, 0, 2)
+R3_APP(units, "Unit Converter", icon16_calc, 436, 364, 0, 0, false)
+R3_APP(cal, "Calendar", icon16_calc, 420, 330, 0, 0, false)
+R3_APP(todo, "To-Do", icon16_calc, 460, 400, 0, 0, false)
 R3_APP(beats, "Beats", icon16_notes, 560, 356, 1, 0, false)
 R3_APP(media, "XIE Media Player", 0, 940, 610, 1, 1, 2)
 static void r3_video_pulse();

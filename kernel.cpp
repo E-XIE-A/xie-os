@@ -6,6 +6,9 @@
 #include "gfx_usb.h"
 #include "gfx_ahci.h"
 #include "gfx_nvme.h"
+#include "gfx_hda.h"
+#include "gfx_install.h"
+#include "gfx_acpi.h"
 #include "gfx.h"
 #include "gfx_text.h"
 #include "gfx_shell.h"
@@ -645,6 +648,9 @@ char read_key_raw() {
             if (scancode == 0x51) {
                 return 18;
             }
+            if (scancode == 0x37) {     // Print Screen (its E0 2A part is ignored above)
+                return 19;
+            }
         } else if (scancode == 0x2A || scancode == 0x36) {
             shift_held = true;
         } else if (scancode == 0xAA || scancode == 0xB6) {
@@ -727,6 +733,9 @@ char poll_key() {
         }
         if (scancode == 0x51) {
             return 18;
+        }
+        if (scancode == 0x37) {         // Print Screen (it also sends E0 2A first, which is ignored above)
+            return 19;
         }
         return 0;
     }
@@ -1873,6 +1882,9 @@ extern "C" char etext[];                        // end of the kernel's code (lin
 // Which page tables are in use. The asm code (kernel_sec.asm) and gfx_sandbox.cpp read these. Start: the old 4 MB-page tables.
 // If the CPU has PAE + NX, build_page_tables() switches all three to the new tables (64-bit entries with the "no execute" bit).
 extern "C" unsigned int g_cr3_k, g_cr3_u, g_cr3_s, g_pae_on, g_nx_on;
+#ifdef __x86_64__
+extern "C" void gfx_high_install(unsigned long long* pdpt);   // gfx.cpp: shows screen memory above 4 GB in a set of tables
+#endif
 extern "C" unsigned int g_cr3_slot[UA_SLOTS];
 unsigned int g_cr3_k = PAGE_DIR_K, g_cr3_u = PAGE_DIR_ADDR, g_cr3_s = PAGE_DIR_SB, g_pae_on = 0, g_nx_on = 0;
 unsigned int g_cr3_slot[UA_SLOTS];   // all 0: no app boxes (no PAE/NX)
@@ -2140,6 +2152,8 @@ static void build_pae_tables() {
     for (unsigned int t = 0; t < 3 + UA_SLOTS; t++) pae_put((unsigned int*)(PAE_PML4 + t * 0x1000), 0, roots[t] | 0x07, 0);
     g_cr3_u = PAE_PML4; g_cr3_s = PAE_PML4 + 0x1000; g_cr3_k = PAE_PML4 + 0x2000;
     for (unsigned int k = 0; k < UA_SLOTS; k++) g_cr3_slot[k] = PAE_PML4 + (3 + k) * 0x1000;
+    // screen memory above 4 GB (new laptops): every table set needs the window, or the screen vanishes when these tables are loaded
+    for (unsigned int t = 0; t < 3 + UA_SLOTS; t++) gfx_high_install((unsigned long long*)(__UINTPTR_TYPE__)roots[t]);
 #else
     g_cr3_u = PAE_PDPT_U; g_cr3_s = PAE_PDPT_S; g_cr3_k = PAE_PDPT_K;
 #endif
@@ -2738,12 +2752,73 @@ static bool confirm_word(Terminal& term, const char* prompt, const char* word) {
     line[n] = 0; term.print("\n");
     return str_equal(line, word);
 }
+// ---- installer: "install" lists the disks, "install <n>" copies XIE onto disk n (see gfx_install.h for the safety rules) ----
+static Terminal* g_inst_term = 0;
+static unsigned int g_inst_last = 101;
+static void inst_progress(unsigned int done, unsigned int total) {
+    unsigned int pct = total ? (done >> 8) * 100 / ((total >> 8) ? (total >> 8) : 1) : 100;   // (>> 8 keeps it in 32 bits)
+    if (pct > 100) pct = 100;
+    if (pct / 10 == g_inst_last / 10) return;               // a line every 10 %
+    g_inst_last = pct;
+    char s[8]; int n = 0; if (pct >= 100) s[n++] = '1'; if (pct >= 10) s[n++] = (char)('0' + (pct / 10) % 10); s[n++] = (char)('0' + pct % 10); s[n++] = '%'; s[n++] = ' '; s[n] = 0;
+    g_inst_term->print(s);
+}
+static void print_mb(Terminal& term, unsigned int sectors) {   // sectors -> "123 MB"
+    char s[12]; int n = 0; unsigned int v = sectors / 2048; char t[12]; int k = 0;
+    do { t[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k) s[n++] = t[--k]; s[n] = 0;
+    term.print(s); term.print(" MB");
+}
+static void install_cmd(Terminal& term, const char* arg) {
+    while (*arg == ' ') arg++;
+    unsigned int need = install_source_size();
+    if (!need) { term.print("The installer copies the USB stick XIE is running from. Start XIE from the stick first (UEFI), then type install.\n"); return; }
+    InstDisk d[6];
+    int nd = install_list(d, 6, need);
+    if (arg[0] == 0) {
+        term.print("XIE installer. It copies this USB stick ("); print_mb(term, need); term.print(") onto an internal disk.\nDisks:\n");
+        if (!nd) term.print("  none found (SATA and NVMe disks are supported)\n");
+        for (int i = 0; i < nd; i++) {
+            char num[4] = { ' ', (char)('1' + i), ' ', 0 }; term.print(num);
+            term.print(d[i].bus == 0 ? " SATA  " : " NVMe  "); term.print(d[i].model); term.print(", "); print_mb(term, d[i].sectors);
+            term.print(": "); term.print(install_why(d[i], need)); term.print("\n");
+        }
+        term.print("To install: install <number>   (it asks before it erases anything)\n");
+        return;
+    }
+    int k = arg[0] - '1';
+    bool other_ok = starts_with(arg + 1, " --erase-other-data");
+    if (k < 0 || k >= nd || (arg[1] != 0 && !other_ok)) { term.print("Unknown disk. Type install to see the list.\n"); return; }
+    InstDisk& t = d[k];
+    if (t.state == INST_NO) { term.print("This disk cannot be used: "); term.print(install_why(t, need)); term.print("\n"); return; }
+    if (t.state == INST_OTHER && !other_ok) {
+        term.print("This disk has other data on it (maybe Windows, Linux or your files). XIE leaves it alone.\n"
+                   "If you are SURE you want to erase all of it, type:  install "); char c[2] = { arg[0], 0 }; term.print(c); term.print(" --erase-other-data\n");
+        return;
+    }
+    term.print("\nDisk: "); term.print(t.model); term.print(", "); print_mb(term, t.sectors); term.print("\n");
+    term.print(t.state == INST_OTHER ? "EVERYTHING on this disk will be erased: Windows, Linux, all files. It cannot be undone.\n"
+                                     : "Everything on this disk will be replaced by XIE.\n");
+    if (!confirm_word(term, "Type ERASE to go on (anything else stops): ", "ERASE")) { term.print("Stopped. Nothing was written.\n"); return; }
+    if (t.state == INST_OTHER) {
+        char want[2] = { arg[0], 0 };
+        if (!confirm_word(term, "Last check: type the disk number again: ", want)) { term.print("Stopped. Nothing was written.\n"); return; }
+    }
+    term.print("Installing. Do not switch the PC off.\n");
+    g_inst_term = &term; g_inst_last = 101;
+    const char* err = install_run(t, inst_progress);
+    term.print("\n");
+    if (err) { term.print("The install did NOT finish: "); term.print(err); term.print("\nThe disk may be half written. XIE will not start from it. You can run install again.\n"); return; }
+    term.print("Done, and checked. Shut down, take the stick out, and start the PC from this disk\n"
+               "(in the firmware's boot menu it is the disk with the name above; Secure Boot must stay off).\n");
+}
+
 static void driveenc_cmd(Terminal& term, const char* arg) {
     while (*arg == ' ') arg++;
     int st = vol_state();
     int kind = blk_kind();
     if (arg[0] == 0 || str_equal(arg, "status")) {
-        if (kind != 1) { term.print(kind == 2 ? "Drive encryption works on the separate data drive (xie-drive.vhd). XIE booted from a stick or disk, which holds the system itself: not supported yet.\n"
+        if (kind != 1 && kind < 3) { term.print(kind == 2 ? "Drive encryption does not work when XIE reads its disk through the BIOS (old start-up). Start XIE through UEFI.\n"
                                               : "There is no data drive in this session.\n"); return; }
         if (st == 0) term.print("The data drive is NOT encrypted.   Type: driveenc on\n");
         else if (st == 1) { term.print("The data drive is encrypted and LOCKED. It opens when you log on with the password of an account that has a key.\n"
@@ -2756,13 +2831,13 @@ static void driveenc_cmd(Terminal& term, const char* arg) {
         }
         return;
     }
-    if (kind != 1) { term.print("Drive encryption needs the separate data drive (xie-drive.vhd).\n"); return; }
+    if (kind != 1 && kind < 3) { term.print("Drive encryption needs a data partition (USB stick, SATA, NVMe or the separate data drive).\n"); return; }
     char pw[64];
     if (str_equal(arg, "on")) {
         if (st != 0) { term.print(st == 3 ? "The drive is damaged: see driveenc status.\n" : "The drive is already encrypted.\n"); return; }
         term.print("This encrypts EVERYTHING on the data drive, in place, with your log-on password (account "); term.print(gdlg_user); term.print(").\n");
         term.print("It takes a while (about 1 minute per 100 MB or more). Do NOT switch off or reset until it says Done:\n");
-        term.print("a power cut half way can destroy the drive. Make a copy of xie-drive.vhd first!\n");
+        term.print("a power cut half way can destroy the drive. Make a copy of your files first!\n");
         if (!confirm_word(term, "Type YES to go on: ", "YES")) { term.print("Nothing was changed.\n"); return; }
         term.print("Your password: "); read_password(term, pw, 64);
         int c = logon_check_password(gdlg_user, pw);
@@ -2772,7 +2847,7 @@ static void driveenc_cmd(Terminal& term, const char* arg) {
         crypto_secure_wipe(pw, 64);
         if (r == 0) { fat_mount(); cfg_init(); term.print("\nDone. The data drive is encrypted and open. At the next log-on your password opens it by itself.\n"); }
         else if (r == 3) term.print("\nThis drive has no room for the encryption header (it needs an empty gap before the FAT32 partition: make the drive with tools/xiedrive.py).\n");
-        else if (r == 4) term.print("\nDISK ERROR during the conversion. The drive may be half converted: restore xie-drive.vhd from your copy.\n");
+        else if (r == 4) term.print("\nDISK ERROR during the conversion. The drive may be half converted: restore your files from your copy.\n");
         else term.print("\nCould not encrypt (out of memory or bad input).\n");
     } else if (str_equal(arg, "off")) {
         if (st != 2) { term.print(st == 0 ? "The drive is not encrypted.\n" : "The drive must be open (logged on with a key) to switch encryption off.\n"); return; }
@@ -2930,6 +3005,7 @@ void run_command(Terminal& term, const char* command) {
         term.print(" beep beep <hz> tune sound on/off sound mouse reboot\n");
         term.print(" passwd   (change your log-on password)\n");
         term.print(" driveenc status|on|off|adduser <name>   (encrypt the whole data drive)\n");
+        term.print(" install   (copy XIE from the USB stick onto an internal disk; asks first)\n");
         term.print(" lock <file>, unlock <file>   (encrypt / decrypt a file with a password; file = name or /path)\n");
     term.print(" cryptotest   (checks the crypto library against official test vectors)\n");
         term.print(" Tip: press Tab to finish a command or file name.\n");
@@ -3273,6 +3349,8 @@ void run_command(Terminal& term, const char* command) {
         char hb3[300]; nvme_report(hb3, sizeof(hb3)); term.print(hb3);
         term.print(g_disk_nvme ? "System disk: the XIE partition on an NVMe SSD\n" : g_disk_ahci ? "System disk: the XIE partition on a SATA disk\n" : g_disk_usb ? "System disk: the XIE partition on the USB stick\n" : (disk_present ? "System disk: IDE/ATA\n" : "System disk: NONE (no profile or settings can be saved)\n"));
         term.print(blk_present() ? (blk_kind() == 3 ? "Data drive: found (partition on the USB stick)\n" : blk_kind() == 4 ? "Data drive: found (partition on the SATA disk)\n" : blk_kind() == 5 ? "Data drive: found (partition on the NVMe SSD)\n" : (blk_kind() == 1 ? "Data drive: found (IDE)\n" : "Data drive: found\n")) : "Data drive: none\n");
+        char hb4[400]; hda_report(hb4, sizeof(hb4)); term.print(hb4);
+        char hb5[300]; acpi_report(hb5, sizeof(hb5)); term.print(hb5);
         term.print(mouse_present ? "Mouse: found\n" : "Mouse: none\n");
         term.print(gfx_ok ? "Screen: graphics mode ok\n" : "Screen: text mode only\n");
     } else if (str_equal(command, "security")) {
@@ -3287,7 +3365,7 @@ void run_command(Terminal& term, const char* command) {
         term.print(" [on ] Terminal programs run in ring 3 (sandbox)\n");
         term.print(" [on ] encrypted files: lock / unlock\n");
         term.print(net_up() ? " [on ] network: online (DHCP)\n" : " [off] network: offline\n");
-        term.print(uapp_ready() ? " [part] GUI apps: Notepad, Calculator, Clock, Paint, Minesweeper, Help, Pictures, Code, Files, Photo Lab, Media Player, Video Editor, Settings, Task Manager, System Properties and the Assistant run in ring 3 (sandboxed, own box each); the secure-connection (TLS) code runs in its own box too; Beats (beat maker) runs in a box; the others still run in ring 0\n"
+        term.print(uapp_ready() ? " [part] GUI apps: Notepad, Calculator, Clock, Paint, Minesweeper, Help, Pictures, Code, Files, Photo Lab, Media Player, Video Editor, Settings, Task Manager, System Properties, PDF Reader, Calendar, To-Do, Unit Converter and the Assistant run in ring 3 (sandboxed, own box each); the secure-connection (TLS) code runs in its own box too; Beats (beat maker) runs in a box; the others still run in ring 0\n"
                                 : " [off] GUI apps still run in ring 0 (this PC/session cannot run the app sandbox)\n");
         term.print(" [on ] TLS 1.3: https:// sites are checked, http:// is NOT encrypted\n");
         term.print(" [on ] firewall: no listeners, no ping, bogus packets dropped\n");
@@ -3296,6 +3374,8 @@ void run_command(Terminal& term, const char* command) {
                  : " [off] data drive not encrypted (type: driveenc on)\n");
         term.print(" [off] no VPN\n");
         term.print("See docs/security.md for details.\n");
+    } else if (str_equal(command, "install") || starts_with(command, "install ")) {
+        install_cmd(term, command + 7);
     } else if (str_equal(command, "driveenc") || starts_with(command, "driveenc ")) {
         driveenc_cmd(term, command + 8);
     } else if (str_equal(command, "passwd")) {
@@ -4058,15 +4138,16 @@ void run_notes(Terminal& term) {
     }
 }
 
-const int NUM_COMMANDS = 49;
+const int NUM_COMMANDS = 50;
 const char* command_names[NUM_COMMANDS] = {
     "help", "clear", "about", "hi", "credits", "uptime", "ticks", "green", "echo",
     "mem", "alloc", "free", "memtest", "history", "calc", "ls", "touch", "write",
     "append", "edit", "cat", "rm", "save", "load", "disk", "programs", "run",
     "tasks", "spawn", "kill", "beep", "tune", "sound", "mouse", "reboot",
-    "cp", "mv", "find", "wc", "cryptotest", "security", "lock", "unlock", "passwd", "driveenc", "net", "ping", "nslookup", "httpget"
+    "cp", "mv", "find", "wc", "cryptotest", "security", "lock", "unlock", "passwd", "driveenc", "install", "net", "ping", "nslookup", "httpget"
 };
 
+void print_prompt(Terminal& term);                  // (below, next to run_shell)
 void tab_complete(Terminal& term, char* buffer, int& length) {
     buffer[length] = 0;
     int word_start = 0;
@@ -4141,18 +4222,26 @@ void tab_complete(Terminal& term, char* buffer, int& length) {
             term.print("  ");
         }
         term.put_char('\n');
-        term.print("> ");
+        print_prompt(term);
         for (int i = 0; i < length; i++) {
             term.put_char(buffer[i]);
         }
     }
 }
 
+// The Terminal prompt in colour: "aie" in green, "@xie" in grey, "> " in cyan. Then back to white for what you type.
+void print_prompt(Terminal& term) {
+    term.color = 0x0a; term.print("aie");
+    term.color = 0x08; term.print("@xie");
+    term.color = 0x0b; term.print("> ");
+    term.color = 0x0f;
+}
 void run_shell(Terminal& term) {
     term.color = 0x0f;
     term.clear();
     show_cursor(term);
-    term.print("XIE Terminal - help for commands, Tab completes, Esc returns to the desktop.\n\n> ");
+    term.print("XIE Terminal - help for commands, Tab completes, Esc returns to the desktop.\n\n");
+    print_prompt(term);
 
     char buffer[80];
     int length = 0;
@@ -4171,7 +4260,7 @@ void run_shell(Terminal& term) {
             history_pos = history_count;
             run_command(term, buffer);
             length = 0;
-            term.print("> ");
+            print_prompt(term);
         } else if (c == 1) {
             if (history_pos > 0) {
                 history_pos--;

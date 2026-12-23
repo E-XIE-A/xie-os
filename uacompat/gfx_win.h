@@ -12,7 +12,7 @@ struct GApp {
     bool (*tick)(GWin*); void (*close)(GWin*); void (*resize)(GWin*, int cw, int ch);
 };
 struct GWin { bool open; int app; int x, y, w, h; int s[16]; int cw, ch; bool maxed; int rx, ry, rw, rh; };
-extern const GApp gapp_calc, gapp_sysinfo, gapp_paint, gapp_mines, gapp_clock, gapp_help, gapp_pictures, gapp_code, gapp_image, gapp_video, gapp_media, gapp_explorer, gapp_taskmgr, gapp_control, gapp_assist, gapp_beats;   // (so they get external linkage: uapp_app.cpp finds them)
+extern const GApp gapp_calc, gapp_sysinfo, gapp_paint, gapp_mines, gapp_clock, gapp_help, gapp_pictures, gapp_code, gapp_image, gapp_video, gapp_media, gapp_explorer, gapp_taskmgr, gapp_control, gapp_assist, gapp_beats, gapp_pdf, gapp_units, gapp_cal, gapp_todo;   // (so they get external linkage: uapp_app.cpp finds them)
 #include "uapp_rt.h"
 void shell_datetime(int* y, int* mo, int* d, int* h24, int* mi, int* s);
 #endif

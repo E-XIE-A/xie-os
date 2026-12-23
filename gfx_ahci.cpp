@@ -99,7 +99,7 @@ static void scan_mbr(int di) {
     for (int i = 0; i < 4; i++) {
         u8* p = mbr + 446 + 16 * i; u32 start = *(u32*)(p + 8), size = *(u32*)(p + 12);
         if (p[4] == 0xDA && !d.sys_start) { d.sys_start = start; d.sys_size = size; d.is_xie = true; }
-        if ((p[4] == 0x0B || p[4] == 0x0C) && !d.data_start) d.data_start = start;
+        if ((p[4] == 0x0B || p[4] == 0x0C || p[4] == 0xDB) && !d.data_start) d.data_start = start;
     }
 }
 
@@ -122,6 +122,16 @@ bool ahci_init() {
         for (u32 n = 0; n < 32 && g_nd < MAXD; n++) {
             if (!(pi & (1u << n))) continue;
             volatile u8* p = port_regs(n);
+            if ((rd(p, 0x28) & 0xF) == 3 && rd(p, 0x24) == 0xFFFFFFFFu && port_stop(p)) {   // a disk is there, but the firmware never woke it ("fast boot")
+                zero(&g_pm[g_nd], sizeof(PortMem));
+                wr(p, 0x00, (u32)(__UINTPTR_TYPE__)g_pm[g_nd].clb); wr(p, 0x04, 0);
+                wr(p, 0x08, (u32)(__UINTPTR_TYPE__)g_pm[g_nd].fis); wr(p, 0x0C, 0);
+                wr(p, 0x30, 0xFFFFFFFFu); wr(p, 0x18, rd(p, 0x18) | 0x16);                    // power on, spin up, receive the disk's first message
+                wr(p, 0x2C, (rd(p, 0x2C) & ~0xFu) | 1);                                      // restart the cable link: the disk introduces itself again
+                u64 e = tsc() + 10 * TSC_MS; while (tsc() < e) { }
+                wr(p, 0x2C, rd(p, 0x2C) & ~0xFu);
+                e = tsc() + 5000 * TSC_MS; while (rd(p, 0x24) == 0xFFFFFFFFu && tsc() < e) { }
+            }
             u32 ssts = rd(p, 0x28);
             if ((ssts & 0xF) != 3 || ((ssts >> 8) & 0xF) != 1) continue;     // nothing plugged in / not active
             if (rd(p, 0x24) != 0x00000101) continue;                          // SATA disk only (not an optical drive)
@@ -155,6 +165,26 @@ bool ahci_sys_write(unsigned int lba, const void* buf) { if (g_xie < 0) return f
 unsigned int ahci_data_start() { return g_xie >= 0 ? g_d[g_xie].data_start : 0; }
 bool ahci_data_read(unsigned int lba, void* buf) { if (g_xie < 0 || !g_d[g_xie].data_start) return false; return disk_rw(g_xie, g_d[g_xie].data_start + lba, buf, false); }
 bool ahci_data_write(unsigned int lba, const void* buf) { if (g_xie < 0 || !g_d[g_xie].data_start) return false; return disk_rw(g_xie, g_d[g_xie].data_start + lba, (void*)buf, true); }
+
+// ---- for the installer (gfx_install.cpp) only ----
+// Reading any disk is harmless. Writing is refused unless the installer unlocked exactly this disk, after the user confirmed it.
+static int g_unlock = -1;
+int ahci_disk_count() { return g_nd; }
+bool ahci_disk_info(int i, unsigned int* sectors, char* model, bool* is_xie) {
+    if (i < 0 || i >= g_nd || !g_d[i].used) return false;
+    *sectors = g_d[i].sectors_hi ? 0xFFFFFFFFu : g_d[i].sectors_lo;      // (XIE counts sectors in 32 bits: 2 TB is the most it can use)
+    for (int k = 0; k < 41; k++) model[k] = g_d[i].model[k];
+    *is_xie = g_d[i].is_xie;
+    return true;
+}
+bool ahci_disk_in_use(int i) { return i == g_xie; }
+bool ahci_raw_read(int i, unsigned int lba, void* buf) { return i >= 0 && i < g_nd && g_d[i].used && disk_rw(i, lba, buf, false); }
+bool ahci_raw_write(int i, unsigned int lba, const void* buf) { return i >= 0 && i == g_unlock && g_d[i].used && disk_rw(i, lba, (void*)buf, true); }
+void ahci_install_unlock(int i) { g_unlock = i; }
+// whole-disk access to the XIE disk XIE runs from (drive encryption needs its partition list and header): never any other disk
+bool ahci_xie_read(unsigned int lba, void* buf) { return g_xie >= 0 && disk_rw(g_xie, lba, buf, false); }
+bool ahci_xie_write(unsigned int lba, const void* buf) { return g_xie >= 0 && disk_rw(g_xie, lba, (void*)buf, true); }
+void ahci_install_lock() { g_unlock = -1; }
 
 static void cat(char* o, int& n, int max, const char* s) { for (int i = 0; s[i] && n < max - 1; i++) o[n++] = s[i]; o[n] = 0; }
 static void cat_num(char* o, int& n, int max, u32 v, int base = 10) {

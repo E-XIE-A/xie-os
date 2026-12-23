@@ -225,13 +225,13 @@ void html_draw(const HtmlPage* p, int x, int y, int w, int h, int scroll) {
     bool ok = false;
     if (g_alive && g_have_page) {
         int dw = w > SB_MAX_W ? SB_MAX_W : w, dh = h > SB_MAX_H ? SB_MAX_H : h;
-        MAIL->a0 = dw; MAIL->a1 = dh; MAIL->a2 = scroll;
+        MAIL->a0 = dw; MAIL->a1 = dh; MAIL->a2 = scroll; MAIL->a3 = gfx_dark ? 1 : 0;   // Dark Pro: the page draws itself dark
         g_sbx_cpu_limit = 500;
         if (sbx_call(SBX_DRAW) == 1) { gfx_blit_scaled(x, y, dw, dh, (const unsigned int*)SB_OUT, dw, dh, dw); ok = true; }
     }
     if (!ok) {
-        gfx_fill(x, y, w, h, 0xFFF0F0);
-        gfx_text(x + 12, y + 12, "The page renderer was stopped. Press Reload to start a new one.", 0x802020, -1);
+        gfx_fill(x, y, w, h, gfx_dark ? 0x1A1416 : 0xFFF0F0);
+        gfx_text(x + 12, y + 12, "The page renderer was stopped. Press Reload to start a new one.", gfx_dark ? 0xE07070 : 0x802020, -1);
     }
 }
 

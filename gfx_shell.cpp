@@ -87,15 +87,15 @@ static int icon_x(int i) { return 6 + (i / 5) * CELL_W; }
 static int icon_y(int i) { return 8 + (i % 5) * CELL_H; }
 
 // ---- start menu table ----
-#define MENU_N 25
+#define MENU_N 29
 static const char* const menu_label[MENU_N] = {
     "Notepad", "Files", "Pictures", "Media Player", "Calculator", "Clock", "Terminal", "Paint", "Snake", "Minesweeper", 0,
-    "Code", "Photo Lab", "Video Editor", "Web Browser", "Assistant", "Beats", 0,
+    "Code", "Photo Lab", "Video Editor", "Web Browser", "Assistant", "Beats", "Unit Converter", "Calendar", "To-Do", "PDF Reader", 0,
     "Settings", "Task Manager", "Help", 0, "System Info", "Restart...", "Shut Down..."
 };
 static const int menu_action[MENU_N] = {
     100 + GA_NOTEPAD, 100 + GA_EXPLORER, 100 + GA_PICTURES, 100 + GA_MEDIA, 100 + GA_CALC, 100 + GA_CLOCK, 100 + GA_TERMINAL, 100 + GA_PAINT, 100 + GA_SNAKE, 100 + GA_MINES, -1,
-    100 + GA_CODE, 100 + GA_IMAGE, 100 + GA_VIDEO, 100 + GA_BROWSER, 100 + GA_ASSIST, 100 + GA_BEATS, -1,
+    100 + GA_CODE, 100 + GA_IMAGE, 100 + GA_VIDEO, 100 + GA_BROWSER, 100 + GA_ASSIST, 100 + GA_BEATS, 100 + GA_UNITS, 100 + GA_CAL, 100 + GA_TODO, 100 + GA_PDF, -1,
     100 + GA_CONTROL, 100 + GA_TASKMGR, 100 + GA_HELP, -1, 100 + GA_SYSINFO, ACT_RESTART, ACT_SHUTDOWN
 };
 static const VIcon* menu_vicon(int i) {       // 0 = no picture (Restart / Shut Down draw their own glyph)
@@ -116,10 +116,14 @@ static const VIcon* menu_vicon(int i) {       // 0 = no picture (Restart / Shut 
     case 14: return &vicon_computer;
     case 15: return &vicon_help;
     case 16: return &vicon_media;
-    case 18: return &vicon_settings;
-    case 19: return &vicon_taskmgr;
-    case 20: return &vicon_help;
-    case 22: return &vicon_computer;
+    case 17: return &vicon_calc;
+    case 18: return &vicon_clock;
+    case 19: return &vicon_notes;
+    case 20: return &vicon_files;
+    case 22: return &vicon_settings;
+    case 23: return &vicon_taskmgr;
+    case 24: return &vicon_help;
+    case 26: return &vicon_computer;
     default: return 0;
     }
 }
@@ -250,6 +254,7 @@ static void update_clock() {
       utc_to_local(&uy, &um, &ud, &h24, &um2);
       g_date_y = uy; g_date_m = um; g_date_d = ud; g_clock_m = um2; g_clock_pm = h24 >= 12; g_clock_h = h24 % 12 == 0 ? 12 : h24 % 12; }
 }
+void shell_today(int* y, int* mo, int* d) { *y = g_date_y; *mo = g_date_m; *d = g_date_d; }   // local date (Calendar)
 void shell_datetime_utc(int* y, int* mo, int* d, int* h24, int* mi, int* sec) {      // the PC's clock as it is (UTC): for certificate checks
     int guard = 0; while ((cmos_read(0x0A) & 0x80) && guard < 100000) guard++;
     unsigned char b = cmos_read(0x0B);
@@ -379,6 +384,10 @@ static const char* app_title(int a) {
     case GA_BROWSER: return gapp_browser.title;
     case GA_ASSIST: return gapp_assist.title;
     case GA_BEATS: return gapp_beats.title;
+    case GA_UNITS: return gapp_units.title;
+    case GA_CAL: return gapp_cal.title;
+    case GA_TODO: return gapp_todo.title;
+    case GA_PDF: return gapp_pdf.title;
     case GA_TERMINAL: return gapp_terminal.title;
     case GA_SNAKE: return gapp_snake.title;
     case GA_SETTINGS: return gapp_settings.title;
@@ -523,7 +532,7 @@ static void draw_menu() {
         }
         const VIcon* ic = menu_vicon(i);
         if (ic) gfx_icon(ex + 12, ey + 7, ic->pal, ic->p16, 16, 16);
-        else power_glyph(ex + 12, ey + 7, i == 22);
+        else power_glyph(ex + 12, ey + 7, i == 27);
         gfx_text_glow(ex + 40, ey + 7, menu_label[i], C_WHITE);
     }
 }
@@ -620,10 +629,51 @@ static void draw_dropdown() {
         gfx_text(ox + 16, y + 5, dd_list[g_dd][i].label, i == g_ddsel ? 0xE6E9ED : DK_TXT, -1);
     }
 }
+// ---- screenshots: Print Screen saves the whole screen as /Pictures/Screenshot-001.bmp (002, 003 ...) ----
+static char g_notice[48];                // a short message in the middle of the top bar
+static unsigned int g_notice_until = 0;
+static void notice(const char* s) {
+    int i = 0; for (; s[i] && i < 47; i++) g_notice[i] = s[i]; g_notice[i] = 0;
+    g_notice_until = ticks + 300;        // 3 seconds
+    gwin_damage_rect(400, 0, 640, BAR_H);
+}
+static void screenshot() {
+    if (!fat_ok()) { notice("Screenshot: no data drive"); return; }
+    FatEntry pics;
+    if (!fat_resolve("/Pictures", &pics)) { unsigned int c; if (!fat_mkdir(fat_root(), "Pictures", &c) || !fat_resolve("/Pictures", &pics)) { notice("Screenshot: no Pictures folder"); return; } }
+    char name[24] = "Screenshot-000.bmp";
+    FatEntry e; int k = 1;
+    for (; k < 1000; k++) {                  // the first free number
+        name[11] = (char)('0' + k / 100); name[12] = (char)('0' + (k / 10) % 10); name[13] = (char)('0' + k % 10);
+        if (!fat_find(pics.cluster, name, &e)) break;
+    }
+    if (k == 1000) { notice("Screenshot: 999 already, delete some"); return; }
+    // BMP: 54 bytes of header, then the rows from the BOTTOM up, 3 bytes per pixel (blue, green, red)
+    static unsigned char hdr[54], row[GFX_W * 3];
+    for (int i = 0; i < 54; i++) hdr[i] = 0;
+    unsigned int data = GFX_W * 3 * GFX_HT, total = 54 + data;
+    hdr[0] = 'B'; hdr[1] = 'M';
+    for (int i = 0; i < 4; i++) { hdr[2 + i] = (unsigned char)(total >> (8 * i)); hdr[34 + i] = (unsigned char)(data >> (8 * i)); }
+    hdr[10] = 54; hdr[14] = 40;                                   // where the pixels start; size of the info part
+    hdr[18] = GFX_W & 255; hdr[19] = GFX_W >> 8; hdr[22] = GFX_HT & 255; hdr[23] = GFX_HT >> 8;
+    hdr[26] = 1; hdr[28] = 24;                                    // 1 plane, 24 bits per pixel
+    FatWriter w;
+    if (!fat_wopen(pics.cluster, name, &w) || !fat_wwrite(&w, hdr, 54)) { notice("Screenshot: could not save"); return; }
+    bool ok = true;
+    for (int y = GFX_HT - 1; y >= 0 && ok; y--) {
+        for (int x = 0; x < GFX_W; x++) { unsigned int c = gfx_getpixel(x, y); row[x * 3] = (unsigned char)c; row[x * 3 + 1] = (unsigned char)(c >> 8); row[x * 3 + 2] = (unsigned char)(c >> 16); }
+        ok = fat_wwrite(&w, row, sizeof(row));
+    }
+    if (!fat_wclose(&w) || !ok) { notice("Screenshot: the drive is full?"); return; }
+    char msg[48] = "Saved /Pictures/"; int n = 16; for (int i = 0; name[i]; i++) msg[n++] = name[i]; msg[n] = 0;
+    notice(msg);
+}
+
 static void draw_topbar() {
     gfx_fill(0, 0, GFX_W, BAR_H, DK_BG);
     gfx_fill(0, BAR_H - 1, GFX_W, 1, DK_LINE);
     if (g_menu || g_hov_xie) gfx_fill(8, 6, 48, 28, 0x1A2026);
+    if (g_notice[0] && (int)(ticks - g_notice_until) < 0) gfx_text(720 - gfx_text_width(g_notice) / 2, 12, g_notice, 0x8FD18F, -1);
     gfx_text_bold(18, 12, "XIE", DK_TXT, -1);
     for (int d = 0; d < 3; d++) {
         if (g_dd == d) gfx_fill(dd_x[d] - 8, 6, gfx_text_width(dd_name[d]) + 16, 28, 0x1A2026);
@@ -679,7 +729,7 @@ static void draw_menu_dark() {
         if (!menu_label[i]) { gfx_fill(ex + 6, ey + 4, ew - 12, 1, DK_LINE); continue; }
         if (i == g_msel) { gfx_fill(ex, ey + 1, ew, MENU_ITEM_H - 2, 0x1A2026); gfx_fill(ex, ey + 4, 2, MENU_ITEM_H - 8, DK_TXT); }
         const VIcon* ic = menu_vicon(i);
-        if (ic) gfx_icon(ex + 12, ey + 7, ic->pal, ic->p16, 16, 16); else power_glyph(ex + 12, ey + 7, i == 22);
+        if (ic) gfx_icon(ex + 12, ey + 7, ic->pal, ic->p16, 16, 16); else power_glyph(ex + 12, ey + 7, i == 27);
         gfx_text(ex + 40, ey + 7, menu_label[i], i == g_msel ? 0xE6E9ED : DK_TXT, -1);
     }
 }
@@ -847,6 +897,8 @@ void gfx_shell_main(Terminal& term) {
         // delay, wake after one tick to do it
         wake_every_ticks = gwin_has_damage() ? 1 : ((textwin_fast() || audio_playing()) ? 5 : (net_present() ? 20 : 100));   // 5 wake-ups/s keep the network card serviced
         char c = read_key();
+        if (c == 19) { screenshot(); c = 0; }                // Print Screen
+        if (g_notice[0] && (int)(ticks - g_notice_until) >= 0) { g_notice[0] = 0; gwin_damage_rect(400, 0, 640, BAR_H); }
         wake_on_second = false;
         mouse_listening = false;
         audio_pump();                   // keep the sound card's buffer full (does nothing when no music plays)

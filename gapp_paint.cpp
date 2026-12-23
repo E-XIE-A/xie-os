@@ -1,4 +1,4 @@
-// XIE Paint: a Microsoft Paint clone for the pixel window manager.
+// XIE Paint: a simple paint program for the pixel window manager (Dark Pro look).
 // Client area 420x330.  Everything is integer math, no libraries.
 #include "gfx.h"
 #include "gfx_win.h"
@@ -32,6 +32,13 @@ static const unsigned int pal28[28] = {
     0xFF8000, 0x804000, 0xFF80C0, 0xFFFF80, 0x80FF80, 0x80C0FF,
     0x004000, 0x004040, 0x000040, 0x8080FF, 0xC0A060, 0x404040
 };
+
+// ---------- Dark Pro colours for everything around the canvas (the canvas keeps its real colours) ----------
+#define FACE  0x1B1D22             // window background
+#define PANEL 0x24272E             // buttons
+#define EDGE  0x3C414B             // thin frames
+#define HOT   0x8E98A8             // frame of the chosen tool / colour
+#define INK   0xC8CCD4             // icon outlines and text
 
 // ---------- state (static globals, one Paint window at a time) ----------
 static unsigned char* const canvas = (unsigned char*)0x2880000;   // palette indices 0..27, 15 = white. Lives in high RAM: the kernel BSS must stay below 0xA0000 (VGA window)
@@ -173,51 +180,51 @@ static void glyph(int t, int bx, int by) {
     case T_PENCIL:
         diag(bx + 6, by + 17, bx + 16, by + 7, 0xFFFF00);
         diag(bx + 7, by + 18, bx + 17, by + 8, 0xFFFF00);
-        diag(bx + 5, by + 17, bx + 15, by + 7, 0x000000);
-        diag(bx + 8, by + 19, bx + 18, by + 9, 0x000000);
-        gfx_pixel(bx + 5, by + 18, 0x000000); gfx_pixel(bx + 5, by + 19, 0x000000);
-        gfx_pixel(bx + 6, by + 19, 0x000000);
+        diag(bx + 5, by + 17, bx + 15, by + 7, INK);
+        diag(bx + 8, by + 19, bx + 18, by + 9, INK);
+        gfx_pixel(bx + 5, by + 18, INK); gfx_pixel(bx + 5, by + 19, INK);
+        gfx_pixel(bx + 6, by + 19, INK);
         gfx_pixel(bx + 6, by + 18, 0xFF8080);
         gfx_pixel(bx + 17, by + 6, 0xFF0000); gfx_pixel(bx + 16, by + 6, 0xFF0000);
         break;
     case T_BRUSH:
-        gfx_fill(bx + 5, by + 15, 4, 4, 0x000000);          // 3x3-ish square tip
+        gfx_fill(bx + 5, by + 15, 4, 4, INK);          // 3x3-ish square tip
         gfx_fill(bx + 6, by + 16, 2, 2, 0x808080);
         diag(bx + 9, by + 14, bx + 18, by + 5, 0x804000);
         diag(bx + 10, by + 15, bx + 19, by + 6, 0x804000);
         break;
     case T_ERASER:
         gfx_fill(bx + 5, by + 9, 14, 8, 0xFFC0C0);
-        gfx_rect(bx + 5, by + 9, 14, 8, 0x000000);
-        gfx_vline(bx + 11, by + 9, 8, 0x000000);
+        gfx_rect(bx + 5, by + 9, 14, 8, INK);
+        gfx_vline(bx + 11, by + 9, 8, INK);
         gfx_fill(bx + 12, by + 10, 6, 6, 0xFFFFFF);
         break;
     case T_FILL:
         gfx_fill(bx + 7, by + 9, 10, 9, 0xC0C0C0);          // bucket body
-        gfx_rect(bx + 7, by + 9, 10, 9, 0x000000);
+        gfx_rect(bx + 7, by + 9, 10, 9, INK);
         gfx_hline(bx + 7, by + 12, 10, 0x0000FF);           // paint inside
         gfx_fill(bx + 8, by + 13, 8, 4, 0x0000FF);
-        diag(bx + 8, by + 8, bx + 12, by + 4, 0x000000);    // handle
-        diag(bx + 16, by + 8, bx + 12, by + 4, 0x000000);
+        diag(bx + 8, by + 8, bx + 12, by + 4, INK);    // handle
+        diag(bx + 16, by + 8, bx + 12, by + 4, INK);
         gfx_pixel(bx + 19, by + 14, 0x0000FF); gfx_pixel(bx + 19, by + 15, 0x0000FF);
         gfx_pixel(bx + 19, by + 16, 0x0000FF);
         break;
     case T_LINE:
-        diag(bx + 5, by + 18, bx + 18, by + 5, 0x000000);
+        diag(bx + 5, by + 18, bx + 18, by + 5, INK);
         break;
     case T_RECT:
-        gfx_rect(bx + 5, by + 7, 15, 11, 0x000000);
+        gfx_rect(bx + 5, by + 7, 15, 11, INK);
         break;
     case T_FRECT:
         gfx_fill(bx + 5, by + 7, 15, 11, 0x808080);
-        gfx_rect(bx + 5, by + 7, 15, 11, 0x000000);
+        gfx_rect(bx + 5, by + 7, 15, 11, INK);
         break;
     case T_PICK:
-        diag(bx + 6, by + 18, bx + 15, by + 9, 0x000000);
+        diag(bx + 6, by + 18, bx + 15, by + 9, INK);
         diag(bx + 7, by + 18, bx + 16, by + 9, 0x808080);
-        gfx_fill(bx + 15, by + 5, 5, 5, 0x000000);
+        gfx_fill(bx + 15, by + 5, 5, 5, INK);
         gfx_fill(bx + 16, by + 6, 3, 3, 0xFF0000);
-        gfx_pixel(bx + 5, by + 19, 0x000000);
+        gfx_pixel(bx + 5, by + 19, INK);
         break;
     }
 }
@@ -247,24 +254,19 @@ static void p_init(GWin* w) {
 static void p_draw(GWin* w, int cx, int cy) {
     (void)w;
     ensure();
-    gfx_fill(cx, cy, 420, 330, C_FACE);
+    gfx_fill(cx, cy, 420, 330, FACE);
 
     // toolbox: 2 columns x 4 rows of 24x24 buttons
     for (int t = 0; t < T_COUNT; t++) {
         int bx = cx + TOOL_X + (t % 2) * 24, by = cy + TOOL_Y + (t / 2) * 24;
         bool on = (t == tool);
-        if (on) {
-            gfx_fill(bx, by, 24, 24, 0xE8E4DC);
-            gfx_bevel(bx, by, 24, 24, GFX_SUNKEN);
-            glyph(t, bx + 1, by + 1);
-        } else {
-            gfx_bevel(bx, by, 24, 24, GFX_RAISED);
-            glyph(t, bx, by);
-        }
+        gfx_fill(bx, by, 23, 23, on ? 0x343945 : PANEL);       // flat button, a little lighter when chosen
+        gfx_rect(bx, by, 23, 23, on ? HOT : EDGE);
+        glyph(t, bx, by);
     }
 
     // canvas: sunken frame + rows drawn as runs of equal colour
-    gfx_bevel(cx + CANVAS_X - 1, cy + CANVAS_Y - 1, CW + 2, CH + 2, GFX_SUNKEN);
+    gfx_rect(cx + CANVAS_X - 1, cy + CANVAS_Y - 1, CW + 2, CH + 2, EDGE);
     org_x = cx + CANVAS_X;
     org_y = cy + CANVAS_Y;
     for (int y = 0; y < CH; y++) {
@@ -288,23 +290,23 @@ static void p_draw(GWin* w, int cx, int cy) {
 
     // current colour box + palette
     gfx_fill(cx + FG_X, cy + FG_Y, 32, 32, pal28[fg]);
-    gfx_bevel(cx + FG_X, cy + FG_Y, 32, 32, GFX_SUNKEN);
+    gfx_rect(cx + FG_X, cy + FG_Y, 32, 32, HOT);
     for (int i = 0; i < 28; i++) {
         int sx = cx + PAL_X + (i % PAL_COLS) * SW_SIZE;
         int sy = cy + PAL_Y + (i / PAL_COLS) * SW_SIZE;
-        gfx_fill(sx, sy, SW_SIZE, SW_SIZE, pal28[i]);
-        gfx_bevel(sx, sy, SW_SIZE, SW_SIZE, GFX_SUNKEN);
-        if (i == fg) gfx_rect(sx + 2, sy + 2, SW_SIZE - 4, SW_SIZE - 4, (i == 0 || i == 4 || i == 24) ? 0xFFFFFF : 0x000000);
+        gfx_fill(sx + 1, sy + 1, SW_SIZE - 2, SW_SIZE - 2, pal28[i]);    // a 1-pixel dark gap between the swatches
+        gfx_rect(sx, sy, SW_SIZE, SW_SIZE, FACE);
+        if (i == fg) { gfx_rect(sx, sy, SW_SIZE, SW_SIZE, 0xFFFFFF); gfx_rect(sx + 1, sy + 1, SW_SIZE - 2, SW_SIZE - 2, 0x000000); }   // white + black ring: visible on every colour
     }
 
     // Clear button
-    gfx_fill(cx + CLR_X, cy + CLR_Y, CLR_W, CLR_H, C_FACE);
-    gfx_bevel(cx + CLR_X, cy + CLR_Y, CLR_W, CLR_H, GFX_RAISED);
-    gfx_text(cx + CLR_X + (CLR_W - gfx_text_width("Clear")) / 2, cy + CLR_Y + 4, "Clear", C_TEXT, -1);
+    gfx_fill(cx + CLR_X, cy + CLR_Y, CLR_W, CLR_H, PANEL);
+    gfx_rect(cx + CLR_X, cy + CLR_Y, CLR_W, CLR_H, EDGE);
+    gfx_text(cx + CLR_X + (CLR_W - gfx_text_width("Clear")) / 2, cy + CLR_Y + 4, "Clear", INK, -1);
 
     // status bar
-    gfx_bevel(cx + 2, cy + 304, 416, 22, GFX_SUNKEN);
-    gfx_text(cx + 8, cy + 307, tool_names[tool], C_TEXT, -1);
+    gfx_fill(cx + 2, cy + 304, 416, 22, 0x15171B); gfx_rect(cx + 2, cy + 304, 416, 22, EDGE);
+    gfx_text(cx + 8, cy + 307, tool_names[tool], INK, -1);
     if (hover_x >= 0) {
         char buf[32];
         char a[12], b[12];
@@ -316,7 +318,7 @@ static void p_draw(GWin* w, int cx, int cy) {
         buf[k++] = ' ';
         for (int i = 0; b[i]; i++) buf[k++] = b[i];
         buf[k] = 0;
-        gfx_text(cx + 200, cy + 307, buf, C_TEXT, -1);
+        gfx_text(cx + 200, cy + 307, buf, 0x8E98A8, -1);
     }
 }
 

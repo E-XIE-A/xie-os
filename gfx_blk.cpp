@@ -135,6 +135,8 @@ static bool bios_has_fat() {
 #ifdef __x86_64__
     return false;                                       // the 64-bit kernel cannot call the BIOS: it uses its own ATA driver
 #endif                            // does the boot disk have a FAT32 partition in its partition table?
+    if (usb_present()) return false;                    // XIE drives the USB controller itself now: one BIOS call would let the BIOS write its old
+                                                        // addresses into the controller and stop every USB device. XIE's own disk drivers do the work instead.
     if (*(volatile unsigned int*)0x5F14 != 0x544F4F42 || *(volatile unsigned char*)0x5F10 < 0x80) return false;
     static unsigned char s[512];
     if (!bios_read(0, s) || s[510] != 0x55 || s[511] != 0xAA) return false;
@@ -157,5 +159,11 @@ int  blk_kind() { pick(); return g_mode; }
 bool blk_raw_read(unsigned int lba, void* buf) { pick(); if (g_mode == 3) return usb_msc_read(usb_data_start() + lba, buf); if (g_mode == 4) return ahci_data_read(lba, buf); if (g_mode == 5) return nvme_data_read(lba, buf); return g_mode == 2 ? bios_read(lba, buf) : (g_mode == 1 ? ide_read(lba, buf) : false); }
 bool blk_raw_write(unsigned int lba, const void* buf) { pick(); if (g_mode == 3) return usb_msc_write(usb_data_start() + lba, buf); if (g_mode == 4) return ahci_data_write(lba, buf); if (g_mode == 5) return nvme_data_write(lba, buf); return g_mode == 2 ? bios_write(lba, buf) : (g_mode == 1 ? ide_write(lba, buf) : false); }
 // the normal way in: an encrypted data drive is decrypted / encrypted on the way (gfx_vol.cpp); a plain one passes straight through
-bool blk_read(unsigned int lba, void* buf) { pick(); if (g_mode == 1 && vol_active()) return vol_read(lba, buf); return blk_raw_read(lba, buf); }
-bool blk_write(unsigned int lba, const void* buf) { pick(); if (g_mode == 1 && vol_active()) return vol_write(lba, buf); return blk_raw_write(lba, buf); }
+// Where the data partition starts on its disk (modes 3, 4, 5); 0 when lba 0 of the block layer already is the disk's sector 0 (mode 1).
+unsigned int blk_data_start() { pick(); return g_mode == 3 ? usb_data_start() : g_mode == 4 ? ahci_data_start() : g_mode == 5 ? nvme_data_start() : 0; }
+// The whole disk the data lives on, sector 0 = its partition list (drive encryption needs that and the header before the partition).
+bool blk_disk_read(unsigned int lba, void* buf) { pick(); if (g_mode == 3) return usb_msc_read(lba, buf); if (g_mode == 4) return ahci_xie_read(lba, buf); if (g_mode == 5) return nvme_raw_read(lba, buf); return blk_raw_read(lba, buf); }
+bool blk_disk_write(unsigned int lba, const void* buf) { pick(); if (g_mode == 3) return usb_msc_write(lba, buf); if (g_mode == 4) return ahci_xie_write(lba, buf); if (g_mode == 5) return nvme_xie_write(lba, buf); return blk_raw_write(lba, buf); }
+static bool enc_mode() { return g_mode == 1 || g_mode >= 3; }
+bool blk_read(unsigned int lba, void* buf) { pick(); if (enc_mode() && vol_active()) return vol_read(blk_data_start() + lba, buf); return blk_raw_read(lba, buf); }
+bool blk_write(unsigned int lba, const void* buf) { pick(); if (enc_mode() && vol_active()) return vol_write(blk_data_start() + lba, buf); return blk_raw_write(lba, buf); }

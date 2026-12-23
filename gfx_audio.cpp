@@ -1,5 +1,6 @@
 // XIE audio driver.
 //
+//  * Two sound cards: Sound Blaster 16 (old, QEMU) and Intel HD Audio (every PC since about 2005, gfx_hda.cpp). XIE takes the first one it finds.
 //  * Sound card: Sound Blaster 16 (QEMU: -device sb16,audiodev=snd0). Base port 0x220, 16-bit DMA channel 5.
 //  * Playback uses a 64 KB ring buffer in RAM at 0x200000 that the card reads over DMA in a loop ("auto-init").
 //    There is NO interrupt handler: audio_pump() asks the DMA chip where the card is, and refills the part it already played.
@@ -8,6 +9,7 @@
 #include "gfx.h"
 #include "gfx_audio.h"
 #include "gfx_fat.h"
+#include "gfx_hda.h"
 
 static inline unsigned char inb(unsigned short port) {
     unsigned char v; asm volatile ("inb %1, %0" : "=a"(v) : "Nd"(port)); return v;
@@ -218,7 +220,13 @@ static bool sb_detect() {
     }
     return sb_found;
 }
-bool audio_card_found() { return sb_found; }
+static bool use_hda = false;                            // true = the sound goes to the HD Audio chip
+static bool card_detect() {
+    if (sb_detect()) return true;
+    use_hda = hda_init();
+    return use_hda;
+}
+bool audio_card_found() { return sb_found || use_hda; }
 
 static int g_volume = 12;
 static void sb_mixer(unsigned char reg, unsigned char v) { outb(SB + 4, reg); outb(SB + 5, v); }
@@ -226,6 +234,7 @@ void audio_set_volume(int v) {
     if (v < 0) v = 0;
     if (v > 15) v = 15;
     g_volume = v;
+    hda_volume(v);
     if (sb_found) { sb_mixer(0x22, (unsigned char)((v << 4) | v)); sb_mixer(0x04, 0xFF); }
 }
 int audio_volume() { return g_volume; }
@@ -250,6 +259,7 @@ static void dma_start() {
 
 // where the card is inside the ring, in bytes
 static unsigned int dma_pos() {
+    if (use_hda) return hda_pos();
     outb(0xD8, 0);
     unsigned int lo = inb(0xC4);
     unsigned int hi = inb(0xC4);
@@ -305,6 +315,7 @@ static void fill_ring(unsigned int bytes) {              // copy audio (or silen
 
 static void sb_halt() {
     if (!running) return;
+    if (use_hda) { hda_stop(); running = false; return; }
     sb_write(0xD9);                                      // leave 16-bit auto-init mode
     sb_write(0xD5);                                      // pause 16-bit DMA
     outb(0xD4, 4 | 1);                                   // mask the DMA channel
@@ -322,6 +333,7 @@ static void start_stream(unsigned int off) {
     fill_ring(RING_SIZE);                                // prime the whole ring before starting
     // --- program the card
     audio_set_volume(g_volume);
+    if (use_hda) { hda_start(ring, RING_SIZE, a_rate, a_chans, written); running = true; paused = false; return; }
     sb_write(0xD1);                                      // speaker on
     sb_write(0x41); sb_write((a_rate >> 8) & 0xFF); sb_write(a_rate & 0xFF);   // output sample rate
     dma_start();
@@ -335,7 +347,7 @@ static void start_stream(unsigned int off) {
 int audio_play(int track) {
     audio_stop();
     if (track < 0 || track >= m_count) return AUDIO_NO_MEDIA;
-    if (!sb_detect()) return AUDIO_NO_CARD;
+    if (!card_detect()) return AUDIO_NO_CARD;
     cur = track; m_loaded = 0xFFFFFFFF;
     unsigned int off = 12, chans = 0, rate = 0, bits = 0, fmt = 0;
     data_off = 0; data_len = 0;
@@ -366,7 +378,7 @@ int audio_play(int track) {
 // total_bytes = length of the whole stream, start_byte = where to begin (multiple of 4). Used by the Video Editor to play its mix.
 int audio_play_feed(unsigned rate, unsigned chans, unsigned total_bytes, unsigned start_byte, void (*fn)(unsigned int, unsigned char*, unsigned int)) {
     audio_stop();
-    if (!sb_detect()) return AUDIO_NO_CARD;
+    if (!card_detect()) return AUDIO_NO_CARD;
     total_bytes &= ~3u; start_byte &= ~3u;
     if (total_bytes < 8 || start_byte >= total_bytes || rate < 5000 || rate > 44100 || (chans != 1 && chans != 2)) return AUDIO_BAD_FILE;
     cur = 0x4000; feeder = fn; m_loaded = 0xFFFFFFFF;       // 0x4000 = "not a track of the media list"
@@ -390,7 +402,8 @@ void audio_seek(unsigned seconds) {
 
 void audio_pause(bool on) {
     if (!running || on == paused) return;
-    sb_write(on ? 0xD5 : 0xD6);                          // pause / continue 16-bit DMA
+    if (use_hda) hda_pause(on);
+    else sb_write(on ? 0xD5 : 0xD6);                          // pause / continue 16-bit DMA
     paused = on;
 }
 
@@ -424,6 +437,7 @@ void audio_pump() {
     unsigned int free_bytes = RING_SIZE - (written - consumed);
     free_bytes &= ~511u;
     if (free_bytes >= 4096) fill_ring(free_bytes - 512);     // keep a little distance from the play position
+    if (use_hda) hda_feed(written);
 }
 
 // ================= spectrum for the visualizer =================

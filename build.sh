@@ -40,7 +40,8 @@ ld -r -m elf_i386 -b binary renderer.bin -o renderer_bin.o
 # ---- ring 3 apps (ua.h): each app is linked on its own at 0x6000000 (the app box), with the same rules as the renderer ----
 # UA_APPS: apps that run in ring 3. "notepad" has its own port (uapp_notepad.cpp); the others are their old gapp_xxx.cpp, compiled against the
 # compat headers in uacompat/ (the drawing calls become draw commands) together with the generic main uapp_app.cpp.
-UA_APPS="notepad calc clock mines paint help pictures code explorer image media video taskmgr sysinfo control assist tls beats"
+UA_APPS="notepad calc clock mines paint help pictures code explorer image media video taskmgr sysinfo control assist tls beats pdf units cal todo"
+UA_EXTRA_pdf="gfx_png"
 UA_EXTRA_pictures="gfx_jpeg"
 UA_EXTRA_media="gfx_video gfx_jpeg"
 UA_EXTRA_assist="gfx_assist_core gfx_assist_intent gfx_assist_nlu gfx_assist_skills"

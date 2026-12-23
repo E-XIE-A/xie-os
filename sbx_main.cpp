@@ -80,6 +80,22 @@ extern const unsigned char gfx_font_aa_reg[95 * 64];
 static unsigned int* B = (unsigned int*)SB_OUT;
 static int BW = 1, BH = 1;                                // bitmap size = stride
 static int cx0, cy0, cx1, cy1;                            // clip rectangle
+// Dark Pro for web pages: while D is true every colour the page draws is turned into its dark twin (pictures are left alone).
+// Light greys become near-black, dark text becomes silver, strong colours stay (very dark ones are lightened so they can be read).
+static bool D = false;
+static unsigned int dk(unsigned int c) {
+    if (!D) return c;
+    int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    int mx = r > g ? (r > b ? r : b) : (g > b ? g : b), mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    int lum = (r * 77 + g * 150 + b * 29) >> 8;
+    if (mx - mn > 64) {
+        if (lum >= 100) return c;
+        return (((unsigned)(r + (255 - r) * 140 / 256)) << 16) | (((unsigned)(g + (255 - g) * 140 / 256)) << 8) | (unsigned)(b + (255 - b) * 140 / 256);
+    }
+    int t = 255 - lum;
+    int n = 14 + ((t * t * 55 / 255 + t * 45) / 100) * 198 / 255;
+    return ((unsigned)n << 16) | ((unsigned)(n + 2) << 8) | (unsigned)(n + 5);
+}
 
 void gfx_clip(int x, int y, int w, int h) {
     int x1 = x + w, y1 = y + h;
@@ -93,6 +109,7 @@ void gfx_clip(int x, int y, int w, int h) {
 }
 void gfx_noclip() { cx0 = 0; cy0 = 0; cx1 = BW; cy1 = BH; }
 void gfx_fill(int x, int y, int w, int h, unsigned int c) {
+    c = dk(c);
     int x1 = x + w, y1 = y + h;
     if (x < cx0) x = cx0;
     if (y < cy0) y = cy0;
@@ -102,6 +119,7 @@ void gfx_fill(int x, int y, int w, int h, unsigned int c) {
     for (int j = y; j < y1; j++) { unsigned int* d = B + j * BW + x; for (int i = x; i < x1; i++) *d++ = c; }
 }
 void gfx_pixel(int x, int y, unsigned int c) {
+    c = dk(c);
     if (x < cx0 || x >= cx1 || y < cy0 || y >= cy1) return;
     B[y * BW + x] = c;
 }
@@ -160,6 +178,7 @@ static void aa_char(int x, int y, const unsigned char* a, unsigned int fg, long 
     }
 }
 void gfx_char(int x, int y, unsigned char ch, unsigned int fg, long bg) {
+    fg = dk(fg); if (bg >= 0) bg = (long)dk((unsigned int)bg);
     if (x >= cx1 || x + 8 <= cx0 || y >= cy1 || y + 16 <= cy0) return;
     if (ch >= 32 && ch < 127) { aa_char(x, y, gfx_font_aa_reg + (ch - 32) * 64, fg, bg); return; }
     const unsigned char* g = SBM->font + ch * 16;
@@ -284,7 +303,9 @@ extern "C" void sbx_main() {
     case SBX_DRAW:
         if (!g_page || m->a0 <= 0 || m->a1 <= 0 || m->a0 > SB_MAX_W || m->a1 > SB_MAX_H) break;
         B = (unsigned int*)SB_OUT; BW = m->a0; BH = m->a1; cx0 = 0; cy0 = 0; cx1 = BW; cy1 = BH;
+        D = m->a3 != 0;                                   // the kernel says whether Dark Pro is on
         html_draw(g_page, 0, 0, BW, BH, m->a2);
+        D = false;
         m->ret = 1;
         break;
     case SBX_LINK_AT:

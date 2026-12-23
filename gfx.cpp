@@ -54,6 +54,14 @@ static inline unsigned short gfxi_inw(unsigned short p) { unsigned short v; asm 
 // ---- state ----
 static unsigned int* gfxi_back = (unsigned int*)0x5800000;       // 1440*900*4 = 5.2 MB, in the free 88..96 MB gap (above the renderer box, below the app boxes)
 static volatile unsigned int* gfxi_lfb = 0;
+// The real screen can differ from the 1440x900 picture XIE draws:
+//   bigger  -> the picture sits in the middle (gfxi_lfb already points at its top-left corner, black around it)
+//   smaller -> gfxi_scale: every copy to the screen shrinks the picture (each screen pixel mixes the 4 nearest picture pixels)
+//   red-green-blue pixels -> gfxi_rgb: red and blue are swapped on the way
+static bool gfxi_scale = false, gfxi_rgb = false;
+static int gfxi_sw = GFX_W, gfxi_sh = GFX_HT;           // real screen size in pixels
+static int gfxi_xs[GFX_W], gfxi_ys[GFX_HT];             // scaling: for each screen column / row, the picture column / row ...
+static unsigned char gfxi_xf[GFX_W], gfxi_yf[GFX_HT];   // ... and how far towards the next one (0..255)
 static int gfxi_pitch = GFX_W;                    // pixels per row in the framebuffer (a BIOS mode can pad rows)
 static unsigned char gfxi_font[4096];
 static bool gfxi_font_ok = false;
@@ -167,6 +175,52 @@ static inline void gfxi_fill_words(unsigned int* d, unsigned int n, unsigned int
     asm volatile ("rep stosl" : "+D"(d), "+c"(n) : "a"(c) : "memory");
 }
 
+#if defined(__x86_64__)
+// Screen memory above 4 GB (common on new PCs): show it at virtual address 4 GB through one extra page directory.
+static unsigned long long gfxi_pd[512] __attribute__((aligned(4096)));
+static bool gfxi_high_used = false;
+static volatile unsigned int* gfxi_map_high(unsigned long long phys, unsigned long long bytes) {
+    unsigned long long cr3; asm volatile ("mov %%cr3, %0" : "=r"(cr3));
+    unsigned long long* pml4 = (unsigned long long*)(__UINTPTR_TYPE__)(cr3 & ~0xFFFULL);
+    unsigned long long* pdpt = (unsigned long long*)(__UINTPTR_TYPE__)(pml4[0] & 0x000FFFFFFFFFF000ULL);
+    unsigned long long first = phys & ~0x1FFFFFULL, n = (phys + bytes - first + 0x1FFFFF) >> 21;
+    if (n > 512) return 0;
+    for (unsigned long long i = 0; i < n; i++) gfxi_pd[i] = (first + (i << 21)) | 0x8BULL | (1ULL << 63);   // present, writable, write-through, 2 MB, no-execute
+    pdpt[4] = (unsigned long long)(__UINTPTR_TYPE__)gfxi_pd | 3;
+    gfxi_high_used = true;
+    asm volatile ("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    return (volatile unsigned int*)(__UINTPTR_TYPE__)(0x100000000ULL + (phys - first));
+}
+// The kernel builds its own page tables later (init_security). It calls this for each one, so the screen window survives the switch.
+extern "C" void gfx_high_install(unsigned long long* pdpt) { if (gfxi_high_used) pdpt[4] = (unsigned long long)(__UINTPTR_TYPE__)gfxi_pd | 3; }
+#endif
+// Reads the rest of the UEFI screen record (see uefi/xie_efi.c) and prepares centring, shrinking and colour swapping.
+static bool gfxi_screen_setup(volatile unsigned int* rec) {
+    gfxi_sw = (int)rec[4]; gfxi_sh = (int)rec[5]; gfxi_rgb = (rec[6] & 1) != 0;
+    if (gfxi_sw < 640 || gfxi_sh < 480 || gfxi_pitch < gfxi_sw) return false;
+    volatile unsigned int* scr;
+    unsigned long long bytes = (unsigned long long)gfxi_pitch * 4 * (unsigned)gfxi_sh;
+    if (rec[3]) {
+#if defined(__x86_64__)
+        scr = gfxi_map_high(((unsigned long long)rec[3] << 32) | rec[1], bytes);
+        if (!scr) return false;
+#else
+        (void)bytes; return false;
+#endif
+    } else scr = (volatile unsigned int*)(__UINTPTR_TYPE__)rec[1];
+    for (int y = 0; y < gfxi_sh; y++) for (int x = 0; x < gfxi_sw; x++) scr[y * gfxi_pitch + x] = 0;   // black, also around the picture
+    if (gfxi_sw >= GFX_W && gfxi_sh >= GFX_HT) {
+        gfxi_lfb = scr + ((gfxi_sh - GFX_HT) / 2) * gfxi_pitch + (gfxi_sw - GFX_W) / 2;
+        return true;
+    }
+    gfxi_scale = true; gfxi_lfb = scr;
+    if (gfxi_sw > GFX_W) gfxi_sw = GFX_W;                  // (only one side too small: shrink that side, keep the other)
+    if (gfxi_sh > GFX_HT) gfxi_sh = GFX_HT;
+    for (int x = 0; x < gfxi_sw; x++) { int p = x * ((GFX_W - 1) * 256 / (gfxi_sw > 1 ? gfxi_sw - 1 : 1)); gfxi_xs[x] = p >> 8; gfxi_xf[x] = (unsigned char)(p & 255); }
+    for (int y = 0; y < gfxi_sh; y++) { int p = y * ((GFX_HT - 1) * 256 / (gfxi_sh > 1 ? gfxi_sh - 1 : 1)); gfxi_ys[y] = p >> 8; gfxi_yf[y] = (unsigned char)(p & 255); }
+    return true;
+}
+
 bool gfx_init() {
     gfx_ok = false;
     // The boot loader asked the BIOS (VBE) for a 1024x768 32-bit mode and left the answer at 0x5F00. This is how it works on real
@@ -176,6 +230,7 @@ bool gfx_init() {
     if (vbe[0] == 0x21455856) {
         base = vbe[1];
         gfxi_pitch = (int)(vbe[2] / 4);
+        if (vbe[7] == 0x32524353 && !gfxi_screen_setup(vbe)) return false;   // "SCR2": the UEFI loader gave size, colour order, 64-bit address
         const unsigned char* rom = (const unsigned char*)0x6000;       // the BIOS font the loader saved
         for (int i = 0; i < 4096; i++) gfxi_font[i] = rom[i];
         gfxi_font_ok = true;
@@ -192,7 +247,7 @@ bool gfx_init() {
         bga_write(4, 0x41);
     }
     gfxi_enable_sse();
-    gfxi_lfb = (volatile unsigned int*)base;
+    if (!gfxi_lfb) gfxi_lfb = (volatile unsigned int*)(__UINTPTR_TYPE__)base;
     gfx_w = GFX_W; gfx_h = GFX_HT;
     mouse_max_x = GFX_W - 1; mouse_max_y = GFX_HT - 1;
     gcx0 = 0; gcy0 = 0; gcx1 = GFX_W; gcy1 = GFX_HT;
@@ -534,6 +589,36 @@ static void gfxi_copy_rect(int x, int y, int w, int h) {
     if (x1 > GFX_W) x1 = GFX_W;
     if (y1 > GFX_HT) y1 = GFX_HT;
     if (x >= x1 || y >= y1) return;
+    if (gfxi_scale) {                                   // shrink: work out which screen pixels show this part of the picture
+        int sx0 = x * gfxi_sw / GFX_W, sx1 = (x1 * gfxi_sw + GFX_W - 1) / GFX_W + 1, sy0 = y * gfxi_sh / GFX_HT, sy1 = (y1 * gfxi_sh + GFX_HT - 1) / GFX_HT + 1;
+        if (sx1 > gfxi_sw) sx1 = gfxi_sw;
+        if (sy1 > gfxi_sh) sy1 = gfxi_sh;
+        for (int j = sy0; j < sy1; j++) {
+            const unsigned int* r0 = gfxi_back + gfxi_ys[j] * GFX_W;
+            const unsigned int* r1 = gfxi_ys[j] + 1 < GFX_HT ? r0 + GFX_W : r0;
+            unsigned int fy = gfxi_yf[j];
+            volatile unsigned int* d = gfxi_lfb + j * gfxi_pitch;
+            for (int i = sx0; i < sx1; i++) {
+                int a = gfxi_xs[i], b = a + 1 < GFX_W ? a + 1 : a;
+                unsigned int fx = gfxi_xf[i], c = 0;
+                for (int sh = 0; sh <= 16; sh += 8) {        // blue, green, red: mix the 4 neighbours
+                    unsigned int top = ((r0[a] >> sh) & 255) * (256 - fx) + ((r0[b] >> sh) & 255) * fx;
+                    unsigned int bot = ((r1[a] >> sh) & 255) * (256 - fx) + ((r1[b] >> sh) & 255) * fx;
+                    c |= (((top * (256 - fy) + bot * fy) >> 16) & 255) << (gfxi_rgb ? 16 - sh : sh);
+                }
+                d[i] = c;
+            }
+        }
+        return;
+    }
+    if (gfxi_rgb) {                                     // red-green-blue screen: swap red and blue on the way
+        for (int j = y; j < y1; j++) {
+            const unsigned int* s = gfxi_back + j * GFX_W;
+            volatile unsigned int* d = gfxi_lfb + j * gfxi_pitch;
+            for (int i = x; i < x1; i++) { unsigned int c = s[i]; d[i] = (c & 0xFF00) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16); }
+        }
+        return;
+    }
     if (x == 0 && x1 == GFX_W && gfxi_pitch == GFX_W) {
         const unsigned int* s = gfxi_back + y * GFX_W;
         volatile unsigned int* d = gfxi_lfb + y * gfxi_pitch;
@@ -543,7 +628,7 @@ static void gfxi_copy_rect(int x, int y, int w, int h) {
     const unsigned int* s = gfxi_back + y * GFX_W + x;
     volatile unsigned int* d = gfxi_lfb + y * gfxi_pitch + x;
     unsigned int n = x1 - x;
-    for (int j = y; j < y1; j++, s += GFX_W, d += GFX_W) gfxi_copy_words(d, s, n);
+    for (int j = y; j < y1; j++, s += GFX_W, d += gfxi_pitch) gfxi_copy_words(d, s, n);   // (rows on the screen are gfxi_pitch apart)
 }
 static void gfxi_draw_cursor() {
     if (!gfxi_cshow) return;
@@ -551,8 +636,14 @@ static void gfxi_draw_cursor() {
     int j1 = gfxi_cy + CUR_H > GFX_HT ? GFX_HT - gfxi_cy : CUR_H;
     int i0 = gfxi_cx < 0 ? -gfxi_cx : 0;
     int i1 = gfxi_cx + CUR_W > GFX_W ? GFX_W - gfxi_cx : CUR_W;
+    int cx = gfxi_cx, cy = gfxi_cy;
+    if (gfxi_scale) {                                   // the arrow keeps its size; only its place is shrunk with the picture
+        cx = gfxi_cx * gfxi_sw / GFX_W; cy = gfxi_cy * gfxi_sh / GFX_HT;
+        if (j1 > gfxi_sh - cy) j1 = gfxi_sh - cy;
+        if (i1 > gfxi_sw - cx) i1 = gfxi_sw - cx;
+    }
     for (int j = j0; j < j1; j++) {
-        volatile unsigned int* row = gfxi_lfb + (gfxi_cy + j) * gfxi_pitch + gfxi_cx;
+        volatile unsigned int* row = gfxi_lfb + (cy + j) * gfxi_pitch + cx;
         unsigned int bl = gfxi_cur_black[j], wh = gfxi_cur_white[j];
         for (int i = i0; i < i1; i++) {
             if ((bl >> i) & 1) row[i] = 0x000000;
@@ -563,21 +654,21 @@ static void gfxi_draw_cursor() {
 void gfx_flip_rect(int x, int y, int w, int h) {
     if (!gfx_ok) return;
     gfxi_copy_rect(x, y, w, h);
-    if (gfxi_cshow && x < gfxi_cx + CUR_W && x + w > gfxi_cx && y < gfxi_cy + CUR_H && y + h > gfxi_cy)
+    if (gfxi_cshow && x < gfxi_cx + CUR_W * 2 && x + w > gfxi_cx && y < gfxi_cy + CUR_H * 2 && y + h > gfxi_cy)
         gfxi_draw_cursor();
 }
 void gfx_flip() { gfx_flip_rect(0, 0, GFX_W, GFX_HT); }
 void gfx_cursor_set(int x, int y) {
     if (!gfx_ok) return;
     if (x == gfxi_cx && y == gfxi_cy) return;
-    if (gfxi_cshow) gfxi_copy_rect(gfxi_cx, gfxi_cy, CUR_W, CUR_H);
+    if (gfxi_cshow) gfxi_copy_rect(gfxi_cx, gfxi_cy, gfxi_scale ? CUR_W * 2 : CUR_W, gfxi_scale ? CUR_H * 2 : CUR_H);
     gfxi_cx = x; gfxi_cy = y;
     gfxi_draw_cursor();
 }
 void gfx_cursor_show(bool on) {
     if (!gfx_ok) return;
     if (on == gfxi_cshow) return;
-    if (!on) gfxi_copy_rect(gfxi_cx, gfxi_cy, CUR_W, CUR_H);
+    if (!on) gfxi_copy_rect(gfxi_cx, gfxi_cy, gfxi_scale ? CUR_W * 2 : CUR_W, gfxi_scale ? CUR_H * 2 : CUR_H);
     gfxi_cshow = on;
     if (on) gfxi_draw_cursor();
 }

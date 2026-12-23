@@ -68,12 +68,25 @@ static u32 submit(bool admin, u32 opc, u32 nsid, u64 prp1, u32 d10, u32 d11, u32
     }
 }
 
+// One 512-byte sector. Disks with 4096-byte sectors can only move 8 of ours at a time: reading takes our piece out of the big sector,
+// writing reads the big sector, changes our piece and writes the whole thing back.
+// lba always counts in 512-byte steps from the start of the disk, whatever the disk's own sector size is.
+static u32 g_have = 0xFFFFFFFF;                          // which big sector is in g_buf right now (0xFFFFFFFF = none)
 static bool rw(u32 lba, void* buf, bool write) {
-    if (!g_ready || g_lbads != 9) return false;
+    if (!g_ready) return false;
+    u32 shift = g_lbads - 9;                             // 0 for 512-byte disks, 3 for 4096-byte disks
+    u32 big = lba >> shift, off = (lba & ((1u << shift) - 1)) * 512;
     u8* b = (u8*)buf;
-    if (write) for (int i = 0; i < 512; i++) g_buf[i] = b[i];
-    if (submit(false, write ? 0x01 : 0x02, 1, (u64)(__UINTPTR_TYPE__)g_buf, lba, 0, 0) != 0) return false;
-    if (!write) for (int i = 0; i < 512; i++) b[i] = g_buf[i];
+    if ((!write || shift) && !(shift && g_have == big)) {
+        g_have = 0xFFFFFFFF;
+        if (submit(false, 0x02, 1, (u64)(__UINTPTR_TYPE__)g_buf, big, 0, 0) != 0) return false;
+        if (shift) g_have = big;
+    }
+    if (!write) { for (int i = 0; i < 512; i++) b[i] = g_buf[off + i]; return true; }
+    g_have = 0xFFFFFFFF;                                 // (if the write fails we no longer trust the copy in memory)
+    for (int i = 0; i < 512; i++) g_buf[off + i] = b[i];
+    if (submit(false, 0x01, 1, (u64)(__UINTPTR_TYPE__)g_buf, big, 0, 0) != 0) return false;
+    if (shift) g_have = big;
     return true;
 }
 
@@ -83,7 +96,7 @@ static void scan_mbr() {
     for (int i = 0; i < 4; i++) {
         u8* p = mbr + 446 + 16 * i; u32 start = *(u32*)(p + 8), size = *(u32*)(p + 12);
         if (p[4] == 0xDA && !g_sys_start) { g_sys_start = start; g_sys_size = size; g_xie = true; }
-        if ((p[4] == 0x0B || p[4] == 0x0C) && !g_data_start) g_data_start = start;
+        if ((p[4] == 0x0B || p[4] == 0x0C || p[4] == 0xDB) && !g_data_start) g_data_start = start;
     }
 }
 
@@ -126,7 +139,7 @@ bool nvme_init() {
         if (submit(true, 0x06, 1, (u64)(__UINTPTR_TYPE__)g_buf, 0, 0, 0) != 0) { note("NVMe: no namespace 1. "); return true; }
         g_sectors = *(u64*)g_buf;
         u32 fmt = g_buf[26] & 0xF; g_lbads = g_buf[128 + 4 * fmt + 2];
-        if (g_lbads != 9) { note("NVMe disk does not use 512-byte sectors (not supported yet). "); return true; }
+        if (g_lbads != 9 && g_lbads != 12) { note("NVMe disk has a strange sector size (only 512 and 4096 work). "); return true; }
         g_ready = true;
         scan_mbr();
     }
@@ -135,6 +148,20 @@ bool nvme_init() {
 
 bool nvme_present() { return g_ok; }
 bool nvme_sys_present() { return g_xie; }
+// ---- for the installer (gfx_install.cpp) only: same rule as SATA ----
+static bool g_unlock = false;
+bool nvme_disk_info(unsigned int* sectors, unsigned int* sector_bytes, bool* is_xie) {
+    if (!g_ready) return false;
+    u64 s = g_sectors << (g_lbads - 9);                  // in 512-byte steps
+    *sectors = (s >> 32) ? 0xFFFFFFFFu : (unsigned int)s;
+    *sector_bytes = 1u << g_lbads; *is_xie = g_xie;
+    return true;
+}
+bool nvme_raw_read(unsigned int lba, void* buf) { return rw(lba, buf, false); }
+bool nvme_raw_write(unsigned int lba, const void* buf) { return g_unlock && rw(lba, (void*)buf, true); }
+void nvme_install_unlock(bool on) { g_unlock = on; }
+bool nvme_xie_write(unsigned int lba, const void* buf) { return g_xie && rw(lba, (void*)buf, true); }   // whole XIE disk only
+
 bool nvme_sys_read(unsigned int lba, void* buf) { return g_xie && lba < g_sys_size && rw(g_sys_start + lba, buf, false); }
 bool nvme_sys_write(unsigned int lba, const void* buf) { return g_xie && lba < g_sys_size && rw(g_sys_start + lba, (void*)buf, true); }
 unsigned int nvme_data_start() { return g_xie ? g_data_start : 0; }
@@ -150,7 +177,7 @@ int nvme_report(char* out, int max) {
     int n = 0; out[0] = 0;
     if (!g_ok) { cat(out, n, max, "NVMe: no controller found. "); cat(out, n, max, g_note); cat(out, n, max, "\n"); return n; }
     cat(out, n, max, "NVMe "); cat_num(out, n, max, g_vendor, 16); cat(out, n, max, ":"); cat_num(out, n, max, g_device, 16);
-    if (g_ready) { cat(out, n, max, ", "); cat_num(out, n, max, (u32)(g_sectors / 2048)); cat(out, n, max, " MB, "); cat(out, n, max, g_xie ? "XIE disk (system + data in use)\n" : "not an XIE disk (left alone)\n"); }
+    if (g_ready) { cat(out, n, max, ", "); cat_num(out, n, max, (u32)(g_sectors >> (20 - g_lbads))); cat(out, n, max, g_lbads == 12 ? " MB, 4096-byte sectors, " : " MB, "); cat(out, n, max, g_xie ? "XIE disk (system + data in use)\n" : "not an XIE disk (left alone)\n"); }
     else cat(out, n, max, ", not usable\n");
     if (g_note[0]) { cat(out, n, max, " notes: "); cat(out, n, max, g_note); cat(out, n, max, "\n"); }
     return n;

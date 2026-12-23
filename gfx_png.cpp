@@ -196,6 +196,19 @@ static bool zlib_inflate(const unsigned char* in, unsigned int inlen, unsigned c
     return true;
 }
 
+// For other file types (PDF): unpacks zlib data of unknown size into out (at most outcap bytes).
+// Returns how many bytes came out; a damaged or too long stream still gives what was unpacked before the problem.
+unsigned int png_unzip(const unsigned char* in, unsigned int inlen, unsigned char* out, unsigned int outcap) {
+    if (inlen < 3) return 0;
+    unsigned int cmf = in[0], flg = in[1];
+    if ((cmf & 15) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 32)) return 0;
+    Inf s;
+    s.in = in; s.inlen = inlen; s.inpos = 2; s.bitbuf = 0; s.bitcnt = 0;
+    s.out = out; s.outcap = outcap; s.outpos = 0;
+    inflate(&s);
+    return s.outpos;
+}
+
 // ---------------------------------------------------------------- PNG decoder
 struct Fmt {                           // what the header + PLTE + tRNS chunks told us
     int ct, depth, chan, bits;         // colour type, bit depth, samples per pixel, bits per pixel

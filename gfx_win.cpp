@@ -6,7 +6,7 @@
 static const GApp* const apps[GA_COUNT] = { &gapp_calc, &gapp_sysinfo, &gapp_paint, &gapp_mines,
     &gapp_notes, &gapp_files, &gapp_terminal, &gapp_snake, &gapp_settings, &gapp_media, &gapp_explorer,
     &gapp_notepad, &gapp_pictures, &gapp_clock, &gapp_taskmgr, &gapp_control, &gapp_help,
-    &gapp_code, &gapp_image, &gapp_video, &gapp_browser, &gapp_assist, &gapp_beats };
+    &gapp_code, &gapp_image, &gapp_video, &gapp_browser, &gapp_assist, &gapp_beats, &gapp_units, &gapp_cal, &gapp_todo, &gapp_pdf };
 
 static GWin wins[GA_COUNT];       // one window slot per app
 static bool minimized[GA_COUNT];  // true = hidden by its [_] button
@@ -177,6 +177,10 @@ const VIcon* gwin_icon(int app) {
     case GA_BROWSER: return &vicon_computer;
     case GA_ASSIST: return &vicon_help;
     case GA_BEATS: return &vicon_media;
+    case GA_UNITS: return &vicon_calc;
+    case GA_CAL: return &vicon_clock;
+    case GA_TODO: return &vicon_notes;
+    case GA_PDF: return &vicon_files;
     default: return &vicon_settings;
     }
 }
