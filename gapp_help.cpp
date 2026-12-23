@@ -73,7 +73,6 @@ static const Topic topics[] = {
 "Convert them to normal JPEG or BMP on your PC first." },
 { "Settings",
 "Open Settings from the Start menu.\n\n"
-"  Personalize      pick a wallpaper\n"
 "  Date and Time    set the computer's clock\n"
 "  Sound and Mouse  volume and pointer speed\n"
 "  About XIE        information about this computer\n\n"

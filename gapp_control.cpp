@@ -42,8 +42,8 @@ static void do_beep() { beep(880, 12); }
 #define CW 640
 #define CH 440
 #define SIDE 150
-enum { T_PERSON, T_TIME, T_ZONE, T_SOUND, T_ABOUT, T_COUNT };
-static const char* const tab_name[T_COUNT] = { "Personalize", "Date and Time", "Time Zone", "Sound and Mouse", "About XIE" };
+enum { T_TIME, T_ZONE, T_SOUND, T_ABOUT, T_COUNT };
+static const char* const tab_name[T_COUNT] = { "Date and Time", "Time Zone", "Sound and Mouse", "About XIE" };
 struct Zone { int min; const char* name; };
 static const Zone zones[] = {
     { -720, "UTC-12  Baker Island" }, { -660, "UTC-11  Samoa" }, { -600, "UTC-10  Hawaii" }, { -540, "UTC-9  Alaska" }, { -480, "UTC-8  Pacific" },
@@ -52,7 +52,7 @@ static const Zone zones[] = {
     { 480, "UTC+8  China / Perth" }, { 540, "UTC+9  Japan / Korea" }, { 600, "UTC+10  Sydney" }, { 720, "UTC+12  New Zealand" } };
 #define NZONES ((int)(sizeof(zones) / sizeof(zones[0])))
 static int zone_index() { for (int i = 0; i < NZONES; i++) if (zones[i].min == g_cfg.tz_min) return i; return -1; }
-static int tab = T_PERSON;
+static int tab = T_TIME;
 static int dt[5];                              // year, month, day, hour (24h), minute being edited
 static char note[64];
 
@@ -93,12 +93,7 @@ static void ct_draw(GWin* w, int cx, int cy) {
     }
     int px = cx + SIDE;
     gfx_text_bold(px + 24, cy + 20, tab_name[tab], 0x1F3A5F, -1);
-    if (tab == T_PERSON) {
-        gfx_text(px + 24, cy + 52, "XIE Dark Pro", 0x14202E, -1);
-        gfx_text(px + 24, cy + 80, "Near-black windows, silver accent.", 0x405060, -1);
-        gfx_text(px + 24, cy + 98, "The look of XIE is fixed: it can not", 0x405060, -1);
-        gfx_text(px + 24, cy + 116, "be changed, on purpose.", 0x405060, -1);
-    } else if (tab == T_TIME) {
+    if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int y = cy + 64 + i * 44;
             gfx_text(px + 24, y + 6, dt_name[i], 0x2A3A4C, -1);
@@ -167,8 +162,7 @@ static bool ct_click(GWin* w, int x, int y) {
     note[0] = 0;
     if (x < SIDE) { int i = (y - 16) / 36; if (y >= 16 && i >= 0 && i < T_COUNT) { tab = i; if (tab == T_TIME) load_time(); } return true; }
     int px = SIDE;
-    if (tab == T_PERSON) {
-    } else if (tab == T_TIME) {
+    if (tab == T_TIME) {
         for (int i = 0; i < 5; i++) {
             int by = 64 + i * 44;
             if (y >= by && y < by + 28) {
@@ -200,7 +194,7 @@ static bool ct_key(GWin* w, int key) {
     if (key == 2 && tab < T_COUNT - 1) { tab++; if (tab == T_TIME) load_time(); return true; }
     return false;
 }
-static void ct_init(GWin* w) { (void)w; cfg_sync(); tab = T_PERSON; note[0] = 0; load_time(); }
+static void ct_init(GWin* w) { (void)w; cfg_sync(); tab = T_TIME; note[0] = 0; load_time(); }
 static bool ct_tick(GWin* w) { (void)w; return tab == T_ABOUT || tab == T_ZONE; }
 
 const GApp gapp_control = { "Settings", icon16_settings, CW, CH, ct_init, ct_draw, ct_click, 0, 0, ct_key, ct_tick, 0 };

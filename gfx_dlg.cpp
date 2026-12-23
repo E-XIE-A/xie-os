@@ -29,20 +29,26 @@ char gdlg_user[16] = "AIE";
 
 // 5x7 pixel patterns for the letters X, I, E (each row is 5 characters)
 static const char* const pat_x[7] = {"#...#", ".#.#.", "..#..", "..#..", "..#..", ".#.#.", "#...#"};
-static const char* const pat_i[7] = {"#####", "..#..", "..#..", "..#..", "..#..", "..#..", "#####"};
 static const char* const pat_e[7] = {"#####", "#....", "#....", "####.", "#....", "#....", "#####"};
+
+static bool sp_scan = false;                                                   // true = letters are drawn with scanlines (a 1 pixel gap every 4th row)
+
+static void big_block(int x, int y, int w, int h, unsigned int c) {
+    if (!sp_scan) { gfx_fill(x, y, w, h, c); return; }
+    for (int yy = 0; yy < h; yy += 4) gfx_fill(x, y + yy, w, (h - yy < 3) ? (h - yy) : 3, c);
+}
 
 static void big_letter(const char* const* pat, int x, int y, int s, unsigned int c) {
     for (int r = 0; r < 7; r++)
         for (int k = 0; k < 5; k++)
-            if (pat[r][k] == '#') gfx_fill(x + k * s, y + r * s, s, s, c);
+            if (pat[r][k] == '#') big_block(x + k * s, y + r * s, s, s, c);
 }
 
-// draws the word XIE, each letter is 5*s wide, gap 2*s. Total width = 19*s, height 7*s
+// draws the word XIE: X and E are 5*s wide, the I is a 1*s bar, gaps 2*s. Total width = 15*s, height 7*s
 static void big_xie(int x, int y, int s, unsigned int c) {
     big_letter(pat_x, x, y, s, c);
-    big_letter(pat_i, x + 7 * s, y, s, c);
-    big_letter(pat_e, x + 14 * s, y, s, c);
+    big_block(x + 7 * s, y, s, 7 * s, c);                                  // the I is one plain straight bar (no top or bottom serifs)
+    big_letter(pat_e, x + 10 * s, y, s, c);
 }
 
 static int slen(const char* s) { int n = 0; while (s[n]) n++; return n; }
@@ -310,19 +316,57 @@ static bool splash_wait(unsigned int hundredths) {
     return false;
 }
 
-static const int SP_TX = 309, SP_TY = 330;   // progress track position (406x16)
+static const int SP_W = 406;                 // progress track width
+static int SP_TX = 309, SP_TY = 330;         // progress track position (set in gdlg_boot_splash so it is centred on any screen size)
 
 static void splash_status(const char* msg) {
-    gfx_clip(0, 360, gfx_w, 24);
+    gfx_clip(0, SP_TY + 30, gfx_w, 24);
     aurora_bg();
     gfx_noclip();
-    gfx_text(gfx_w / 2 - gfx_text_width(msg) / 2, 366, msg, 0xC8CDD4, -1);
-    gfx_flip_rect(0, 360, gfx_w, 24);
+    gfx_text(gfx_w / 2 - gfx_text_width(msg) / 2, SP_TY + 36, msg, 0xC8CDD4, -1);
+    gfx_flip_rect(0, SP_TY + 30, gfx_w, 24);
 }
 
-static void splash_wordmark(int wx, int wy, unsigned int c, bool glow) {
-    if (glow) big_xie(wx + 3, wy + 4, 8, 0x050608);                             // soft shadow
-    big_xie(wx, wy, 8, c);
+#define SP_GREEN 0x3DFF8A                                                      // the XIE green
+
+static unsigned int sp_rand_state = 12345;
+static unsigned int sp_rand() {                                                // tiny random numbers for the glitch effect
+    sp_rand_state = sp_rand_state * 1103515245u + 12345u;
+    return (sp_rand_state >> 16) & 0x7FFF;
+}
+
+
+// glitch frame: the word is drawn in thin slices, each slice is shifted sideways by a random amount.
+// "amount" 0 = clean word, bigger = more broken. "show" (0..8) = how many slices are drawn at all.
+static void splash_glitch(int wx, int wy, int amount, int show) {
+    gfx_clip(wx - 90, wy - 40, 15 * 8 + 180, 7 * 8 + 54);
+    aurora_bg();
+    gfx_noclip();
+    sp_scan = true;                                                            // scanline look (a thin gap every 4th pixel row)
+    for (int r = 0; r < 14; r++) {
+        if ((int)(sp_rand() % 8) >= show) continue;                            // this slice is not on yet
+        int off = amount ? (int)(sp_rand() % (2 * amount + 1)) - amount : 0;
+        unsigned int col = (amount > 10 && (sp_rand() & 3) == 0) ? 0xE6FFF0 : SP_GREEN;   // sometimes a white flash
+        gfx_clip(wx - 90, wy + r * 4, 15 * 8 + 180, 4);
+        big_xie(wx + off, wy, 8, col);
+        gfx_noclip();
+    }
+    sp_scan = false;
+    gfx_flip_rect(wx - 90, wy - 40, 15 * 8 + 180, 7 * 8 + 54);
+}
+
+// the finished word: dim green glow, green letters, scanlines, a bright line that sweeps down it, and a blinking cursor
+static void splash_logo(int wx, int wy, int sweep, bool cursor) {
+    gfx_clip(wx - 90, wy - 40, 15 * 8 + 180, 7 * 8 + 54);
+    aurora_bg();
+    gfx_noclip();
+    sp_scan = true;
+    big_xie(wx + 2, wy + 2, 8, 0x0E4A28);
+    big_xie(wx, wy, 8, SP_GREEN);
+    sp_scan = false;
+    if (sweep >= 0) gfx_blend(wx - 4, wy + sweep, 15 * 8 + 8, 3, 0xBFFFD8, 120);
+    if (cursor) gfx_fill(wx + 15 * 8 + 12, wy + 7 * 8 - 8, 24, 8, SP_GREEN);
+    gfx_flip_rect(wx - 90, wy - 40, 15 * 8 + 180, 7 * 8 + 54);
 }
 
 void gdlg_boot_splash() {
@@ -330,23 +374,23 @@ void gdlg_boot_splash() {
     gfx_cursor_show(false);
     aurora_bg();
     bool skip = false;
-    int wx = (gfx_w - 19 * 8) / 2, wy = 212;
-    unsigned int fade[4] = {0x2A2E34, 0x6A7078, 0xB8BEC6, 0xE6E9EE};
+    int oy = (gfx_h > 768) ? (gfx_h - 768) / 2 : 0;                           // everything sits in the middle of the screen, also when it is taller than 768
+    int wx = (gfx_w - 15 * 8) / 2, wy = 212 + oy;
+    SP_TX = (gfx_w - SP_W) / 2;                                                // the bar is centred left to right
+    SP_TY = 330 + oy;
     gfx_flip();
-    for (int i = 0; i < 4; i++) {
-        gfx_clip(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
-        aurora_bg();
-        gfx_noclip();
-        splash_wordmark(wx, wy, fade[i], i >= 2);
-        gfx_flip_rect(wx - 80, wy - 40, 19 * 8 + 160, 7 * 8 + 80);
-        if (!skip) skip = splash_wait(25);
+    for (int f = 0; f < 9; f++) {                                              // digital start-up: the word flickers on, slice by slice, and settles
+        splash_glitch(wx, wy, (8 - f) * 3, f + 1);
+        if (!skip) skip = splash_wait(6);
     }
-    gfx_blend(wx, wy + 7 * 8 + 14, 19 * 8, 2, 0x7A828C, 200);
+    splash_logo(wx, wy, -1, false);
+    if (!skip) skip = splash_wait(20);
+    gfx_blend(wx, wy + 7 * 8 + 14, 15 * 8, 2, SP_GREEN, 150);
     const char* tagline = "Built from scratch in C++ and assembly";
-    gfx_text(gfx_w / 2 - gfx_text_width(tagline) / 2, 298, tagline, 0x8E959E, -1);
+    gfx_text(gfx_w / 2 - gfx_text_width(tagline) / 2, 298 + oy, tagline, 0x8E959E, -1);
     const char* foot = "XIE - a hobby operating system";
     gfx_text(gfx_w / 2 - gfx_text_width(foot) / 2, gfx_h - 40, foot, 0x6C737C, -1);
-    gfx_blend_gv(SP_TX - 1, SP_TY - 1, 408, 18, 0xFFFFFF, 0xFFFFFF, 50, 50, 5, 5);   // track
+    gfx_blend_gv(SP_TX - 1, SP_TY - 1, 408, 18, SP_GREEN, SP_GREEN, 60, 60, 5, 5);   // track
     gfx_blend_gv(SP_TX, SP_TY, 406, 16, 0x0B0D11, 0x1A1E24, 235, 235, 5, 5);
     gfx_flip();
 
@@ -355,9 +399,10 @@ void gdlg_boot_splash() {
         else if (i == 14) { splash_status("Loading your files..."); disk_load(); settings_load(); fat_mount(); cfg_init(); }
         else if (i == 30) splash_status("Starting the desktop...");
         int fw = (i + 1) * 402 / 40;
-        gfx_blend_gv(SP_TX + 2, SP_TY + 2, fw, 12, 0xC8CDD4, 0x8A9098, 250, 250, 4, 4);
+        gfx_blend_gv(SP_TX + 2, SP_TY + 2, fw, 12, 0x5CFFA0, 0x1FA85A, 250, 250, 4, 4);
         gfx_blend(SP_TX + 3, SP_TY + 2, fw - 2, 5, 0xFFFFFF, 70);
         gfx_flip_rect(SP_TX, SP_TY, 406, 16);
+        splash_logo(wx, wy, (i * 5) % 56, ((i / 3) & 1) == 0);                 // the bright line sweeps down the word, the cursor blinks
         if (!skip) skip = splash_wait(4);
     }
     if (!skip) {

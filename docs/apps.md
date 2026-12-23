@@ -16,7 +16,7 @@ Keys below come from the app sources and the in-OS Help.
 | **Paint** | Canvas with tools Pencil, Brush, Eraser, Fill, Line, Rectangle, Filled rect, Pick colour, a 28-colour palette and Clear | Mouse |
 | **Snake** | Classic Snake in a text window with a menu for speed/colour | Arrows, Enter, Esc |
 | **Minesweeper** | Beginner board, 9x9 with 10 mines | Mouse; `F` toggles flag mode, `R`/`N` new game |
-| **Settings** | Tabs: Personalize (wallpaper), Date and Time, Sound and Mouse, About XIE. Saved to `/System/settings.txt` | Mouse |
+| **Settings** | Tabs: Date and Time, Sound and Mouse, About XIE. Saved to `/System/settings.txt` | Mouse |
 | **Task Manager** | Lists open windows ("tasks") | Up/Down, Del ends the selected task |
 | **Help** | Built-in topics: Getting started, Files, Notepad, Media Player, Pictures, Settings, The data drive, Keyboard shortcuts, Troubleshooting, About | Up/Down to pick, scroll |
 | **System Info** | System Properties window (memory, disk, etc.) | — |

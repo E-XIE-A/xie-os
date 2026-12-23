@@ -849,10 +849,14 @@ static void wp_dark() {                                          // Dark Pro wal
     const int S = 18, LW = 8 * S, GAP = 28, tw = 3 * LW + 2 * GAP;   // each letter is 8x16 blocks of 18 px
     int ox = (GFX_W - tw) / 2, oy = (GFX_HT - 16 * S) / 2 - 10;
     static const unsigned char word[3] = { 'X', 'I', 'E' };
+    int r0 = 15, r1 = 0;                                             // first and last pixel row of a capital letter (taken from the E)
+    { const unsigned char* ge = gfx_font_bits('E'); for (int r = 0; r < 16; r++) if (ge[r]) { if (r < r0) r0 = r; if (r > r1) r1 = r; } }
     for (int k = 0; k < 3; k++) {
         const unsigned char* gl = gfx_font_bits(word[k]);
         for (int r = 0; r < 16; r++) for (int b = 0; b < 8; b++) {
-            if (!(gl[r] & (0x80 >> b))) continue;
+            bool on = (gl[r] & (0x80 >> b)) != 0;
+            if (k == 1) on = (r >= r0 && r <= r1 && (b == 3 || b == 4));   // the I is a plain straight bar (no top or bottom serifs)
+            if (!on) continue;
             for (int j = 0; j < S; j++) {
                 unsigned int* d = gfxi_wall + (oy + r * S + j) * GFX_W + ox + k * (LW + GAP) + b * S;
                 for (int i = 0; i < S; i++) { unsigned int c = d[i]; d[i] = c + 0x060606u; }
